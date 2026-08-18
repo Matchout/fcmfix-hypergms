@@ -1,12 +1,12 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v3（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v3.1（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
-#   3. UI 状态卡：hooks 安装数 + 命中计数 + 最近命中时间
+#   3. UI 状态卡（重写布局，无重叠）：hooks 安装数 + 命中计数 +
+#      最近命中时间
 #   4. 包名更换：com.kooritea.fcmfix -> com.hypergms.fcmfix
-#      （LSPosed 视为全新模块，可与官方版共存）
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       rename/patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -83,13 +83,6 @@ jobs:
           import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
           import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 
-          /**
-           * HyperGMS KeepAlive — HyperOS 系统级 GMS/FCM 保活入口。
-           * 移植自 io.github.howard20181.hyperos.fcmlive (HyperOS_FCM_Live)。
-           * 与 fcmfix 的 XposedMain 并存（java_init.list 第二入口），零耦合。
-           * 状态经 Settings.Global 上报给模块 UI（hypergms_status_sys / _pk）。
-           * PowerExemptionManager 为 hidden API，全部走反射。
-           */
           @SuppressWarnings("unchecked")
           public final class HyperGmsEntry extends XposedModule {
 
@@ -548,8 +541,8 @@ jobs:
           }
           JAVA_EOF
 
-      # ---------- 包名更换 + MainActivity 状态卡注入 ----------
-      - name: Rename package and inject status card
+      # ---------- 包名更换 + 布局重写 + MainActivity 状态卡 ----------
+      - name: Rename package, rewrite layout, inject status card
         run: |
           set -euo pipefail
           cat > patch.py <<'PY_EOF'
@@ -588,7 +581,45 @@ jobs:
                   java.write_text(t)
                   print("patched", java.relative_to(root))
 
-          # ---- 4) MainActivity：注入 HyperGMS 状态卡 ----
+          # ---- 4) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
+          ly = root / "app/src/main/res/layout/activity_main.xml"
+          new_layout = '''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+
+              <TextView
+                  android:id="@+id/hypergms_status"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:padding="12dp"
+                  android:textSize="13sp"
+                  android:background="#E8F0FE"
+                  android:textColor="#000000" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent">
+
+                  <ProgressBar
+                      android:id="@+id/progress_bar"
+                      android:layout_gravity="center"
+                      android:layout_width="60dp"
+                      android:layout_height="60dp" />
+
+                  <androidx.recyclerview.widget.RecyclerView
+                      android:id="@+id/recycler_view"
+                      android:visibility="gone"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+              </FrameLayout>
+          </LinearLayout>
+          '''
+          ly.write_text(new_layout)
+          print("rewrote activity_main.xml (vertical header)")
+
+          # ---- 5) MainActivity：注入 HyperGMS 状态卡逻辑（findViewById 方式）----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
           t = t.replace("package com.kooritea.fcmfix;",
@@ -603,16 +634,7 @@ jobs:
 
               private void initHyperGmsStatusView() {
                   try {
-                      android.view.ViewParent parentView = findViewById(R.id.progress_bar).getParent();
-                      if (parentView instanceof ViewGroup && !(parentView instanceof RecyclerView)) {
-                          ViewGroup vg = (ViewGroup) parentView;
-                          hypergmsStatus = new TextView(this);
-                          hypergmsStatus.setTextSize(13);
-                          hypergmsStatus.setPadding(dp(12), dp(10), dp(12), dp(10));
-                          hypergmsStatus.setTextColor(0xFF000000);
-                          hypergmsStatus.setBackgroundColor(0xFFE8F0FE);
-                          vg.addView(hypergmsStatus, 0);
-                      }
+                      hypergmsStatus = findViewById(R.id.hypergms_status);
                       refreshHyperGmsStatus();
                       hypergmsHandler.postDelayed(statusRunnable, 2000);
                   } catch (Throwable e) {
@@ -677,10 +699,6 @@ jobs:
                       String k = it.next();
                       sb.append(k).append("=").append(hits.optInt(k, 0)).append("  ");
                   }
-              }
-
-              private int dp(int v) {
-                  return Math.round(getResources().getDisplayMetrics().density * v);
               }
           '''
           t = t[:idx] + status_block + t[idx:]
