@@ -1,0 +1,535 @@
+# =============================================================
+# fcmfix × HyperGMS KeepAlive 源码级合并构建（libxposed API 101）
+# -------------------------------------------------------------
+# 原理：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry.java
+#       （澎湃 GMS 系统级保活 10 组 hook）→ java_init.list 注册
+#       第二入口 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）编译
+# 产物：fcmfix_hypergms_merged.apk（V1+V2+V3，API 101）
+# 使用：
+#   - push 到任意仓库（可为空仓库，构建不依赖仓库文件）
+#   - 或 Actions → Run workflow（可指定上游 ref，默认 master）
+#   - 安装前必须卸载旧版 fcmfix（签名不同）
+#   - LSPosed 启用后勾选：system / com.miui.powerkeeper / com.google.android.gms
+#     （scope.list 已预置 gms，ReconnectManagerFix 需要它）
+# =============================================================
+name: Build Merged FCMFix-HyperGMS
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'fcmfix 上游分支/标签'
+        required: false
+        default: 'master'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_PASS: mergedpass123
+      KEYSTORE_ALIAS: merged
+      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'master' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          yes | sdkmanager "platforms;android-36" "build-tools;36.0.0" >/dev/null
+
+      - name: Clone upstream fcmfix
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_REF" \
+            https://github.com/kooritea/fcmfix.git src
+          ls src/app/src/main/java/com/kooritea/fcmfix/
+
+      # ---------- 注入 HyperGmsEntry（澎湃 GMS 系统级保活） ----------
+      - name: Inject HyperGmsEntry source
+        run: |
+          set -euo pipefail
+          mkdir -p src/app/src/main/java/com/kooritea/fcmfix/hypergms
+          cat > src/app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java <<'JAVA_EOF'
+          package com.kooritea.fcmfix.hypergms;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerExemptionManager;
+          import android.util.Log;
+
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.Arrays;
+          import java.util.List;
+
+          import io.github.libxposed.api.XposedModule;
+          import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
+          import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
+
+          /**
+           * HyperGMS KeepAlive — HyperOS 系统级 GMS/FCM 保活入口。
+           * 移植自 io.github.howard20181.hyperos.fcmlive (HyperOS_FCM_Live)，
+           * 与 fcmfix 的 XposedMain 并存（java_init.list 第二入口），零耦合。
+           * 作用域：system_server + com.miui.powerkeeper。
+           */
+          @SuppressWarnings("unchecked")
+          public final class HyperGmsEntry extends XposedModule {
+
+              private static final String TAG = "HyperGMS";
+              private static final String GMS = "com.google.android.gms";
+              private static final String GMS_PERSISTENT = "com.google.android.gms.persistent";
+              private static final String C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
+              private static final List<String> GMS_ACTIONS = Arrays.asList(
+                      "com.google.android.gcm.CONNECTED",
+                      "com.google.android.gms.gcm.HEARTBEAT_ALARM",
+                      "com.google.android.intent.action.GCM_RECONNECT",
+                      "com.google.android.gcm.DISCONNECTED");
+
+              private PowerExemptionManager powerExemptionManager;
+              private int installedCount;
+
+              @Override
+              public void onPackageReady(PackageReadyParam param) {
+                  if (!param.isFirstPackage()) return;
+                  if (!"com.miui.powerkeeper".equals(param.getPackageName())) return;
+                  hookPowerkeeper(param.getClassLoader());
+                  log(Log.INFO, TAG, "HyperGMS injected into powerkeeper, hooks=" + installedCount);
+              }
+
+              @Override
+              public void onSystemServerStarting(SystemServerStartingParam param) {
+                  ClassLoader cl = param.getClassLoader();
+                  hookGreeze(cl);
+                  hookDomesticPolicy(cl);
+                  hookListAppsBlacklist(cl);
+                  hookAwareResource(cl);
+                  hookCheckAutoStart(cl);
+                  hookProcessPolicy(cl);
+                  hookAmsBroadcast(cl);
+                  log(Log.INFO, TAG, "HyperGMS injected into system_server, hooks=" + installedCount);
+              }
+
+              private void logError(String section, Throwable t) {
+                  log(Log.ERROR, TAG, "Failed to hook " + section + ": " + t);
+              }
+
+              // ================= powerkeeper =================
+              private void hookPowerkeeper(ClassLoader cl) {
+                  try {
+                      Class<?> netd = Class.forName("com.miui.powerkeeper.utils.NetdExecutor", false, cl);
+                      Method m = netd.getDeclaredMethod("initGmsChain", String.class, int.class, String.class);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          Object[] args = chain.getArgs().toArray();
+                          args[2] = "ACCEPT";
+                          return chain.proceed(args);
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("NetdExecutor.initGmsChain", t);
+                  }
+
+                  try {
+                      Class<?> obs = Class.forName("com.miui.powerkeeper.utils.GmsObserver", false, cl);
+                      String[] names = {"updateGmsAlarm", "updateGmsNetWork", "updateGoogleReletivesWakelock"};
+                      for (String name : names) {
+                          try {
+                              Method m = obs.getDeclaredMethod(name, boolean.class);
+                              deoptimize(m);
+                              hook(m).intercept(chain -> {
+                                  Object[] args = chain.getArgs().toArray();
+                                  args[0] = Boolean.FALSE;
+                                  return chain.proceed(args);
+                              });
+                              installedCount++;
+                          } catch (Throwable t) {
+                              logError("GmsObserver." + name, t);
+                          }
+                      }
+                  } catch (Throwable t) {
+                      logError("GmsObserver", t);
+                  }
+
+                  try {
+                      Class<?> helper = Class.forName("com.miui.powerkeeper.provider.GlobalFeatureConfigureHelper", false, cl);
+                      Method m = helper.getDeclaredMethod("getDozeWhiteListApps", Bundle.class);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          Object result = chain.proceed();
+                          if (result instanceof List) {
+                              List<Object> list = (List<Object>) result;
+                              if (!list.contains(GMS)) list.add(GMS);
+                          }
+                          return result;
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("getDozeWhiteListApps", t);
+                  }
+              }
+
+              // ================= GreezeManagerService =================
+              private void hookGreeze(ClassLoader cl) {
+                  try {
+                      Class<?> cls = Class.forName("com.miui.server.greeze.GreezeManagerService", false, cl);
+                      try {
+                          Method mAllow = cls.getDeclaredMethod(
+                                  "isAllowBroadcast", int.class, String.class, int.class, String.class, String.class);
+                          Method mGetPkg = cls.getDeclaredMethod("getPackageNameFromUid", int.class);
+                          mGetPkg.setAccessible(true);
+                          deoptimize(mAllow);
+                          hook(mAllow).intercept(chain -> {
+                              String callee = null;
+                              try {
+                                  Object uid = chain.getArg(2);
+                                  if (uid instanceof Integer) {
+                                      Object res = getInvoker(mGetPkg).invoke(
+                                              chain.getThisObject(), new Object[]{uid});
+                                      if (res instanceof String) callee = (String) res;
+                                  }
+                              } catch (Throwable t) {
+                                  log(Log.ERROR, TAG, "Failed to get callee package name: " + t);
+                              }
+                              Object arg3 = chain.getArg(3);
+                              if (callee == null && arg3 instanceof String) callee = (String) arg3;
+
+                              Object arg1 = chain.getArg(1);
+                              Object arg4 = chain.getArg(4);
+                              String pkg1 = arg1 instanceof String ? (String) arg1 : null;
+                              String action = arg4 instanceof String ? (String) arg4 : null;
+
+                              boolean pass1 = GMS.equals(pkg1) && C2DM_RECEIVE.equals(action);
+                              boolean pass2 = (GMS.equals(callee) || GMS_PERSISTENT.equals(callee))
+                                      && action != null && GMS_ACTIONS.contains(action);
+                              if (pass1 || pass2) return Boolean.TRUE;
+                              return chain.proceed();
+                          });
+                          installedCount++;
+                      } catch (Throwable t) {
+                          logError("GreezeManagerService#isAllowBroadcast", t);
+                      }
+
+                      try {
+                          Method m = cls.getDeclaredMethod("deferBroadcastForMiui", String.class);
+                          deoptimize(m);
+                          hook(m).intercept(chain -> {
+                              Object a = chain.getArg(0);
+                              if (a instanceof String && GMS_ACTIONS.contains(a)) return Boolean.FALSE;
+                              return chain.proceed();
+                          });
+                          installedCount++;
+                      } catch (Throwable t) {
+                          logError("GreezeManagerService#deferBroadcastForMiui", t);
+                      }
+
+                      try {
+                          Method m = cls.getDeclaredMethod("triggerGMSLimitAction", boolean.class);
+                          deoptimize(m);
+                          hook(m).intercept(chain -> {
+                              Object[] args = chain.getArgs().toArray();
+                              args[0] = Boolean.FALSE;
+                              return chain.proceed(args);
+                          });
+                          installedCount++;
+                      } catch (Throwable t) {
+                          logError("GreezeManagerService#triggerGMSLimitAction", t);
+                      }
+                  } catch (Throwable t) {
+                      logError("GreezeManagerService", t);
+                  }
+              }
+
+              // ================= DomesticPolicyManager =================
+              private void hookDomesticPolicy(ClassLoader cl) {
+                  try {
+                      Method m = Class.forName("com.miui.server.greeze.DomesticPolicyManager", false, cl)
+                              .getDeclaredMethod("deferBroadcast", String.class);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> Boolean.FALSE);
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("DomesticPolicyManager.deferBroadcast", t);
+                  }
+              }
+
+              // ================= Greeze 黑名单字段清理 =================
+              private void hookListAppsBlacklist(ClassLoader cl) {
+                  hookBlacklistField(cl, "com.miui.server.greeze.power.ListAppsManager",
+                          "mSystemBlackList", "ListAppsManager.mSystemBlackList");
+              }
+
+              private void hookAwareResource(ClassLoader cl) {
+                  hookBlacklistField(cl, "com.miui.server.greeze.power.AwareResourceControl",
+                          "mNoNetworkBlackUids", "AwareResourceControl.mNoNetworkBlackUids");
+              }
+
+              private void hookBlacklistField(ClassLoader cl, String clsName, String fieldName, String section) {
+                  try {
+                      Class<?> cls = Class.forName(clsName, false, cl);
+                      Field f = cls.getDeclaredField(fieldName);
+                      f.setAccessible(true);
+                      boolean hooked = false;
+                      for (java.lang.reflect.Constructor<?> ctor : cls.getDeclaredConstructors()) {
+                          deoptimize(ctor);
+                          hook(ctor).intercept(chain -> {
+                              Object result = chain.proceed();
+                              try {
+                                  Object value = f.get(chain.getThisObject());
+                                  if (value instanceof List) ((List<Object>) value).remove(GMS);
+                              } catch (Throwable t) {
+                                  logError(section, t);
+                              }
+                              return result;
+                          });
+                          hooked = true;
+                      }
+                      if (hooked) installedCount++;
+                  } catch (Throwable t) {
+                      logError(section, t);
+                  }
+              }
+
+              // ================= checkApplicationAutoStart =================
+              private void hookCheckAutoStart(ClassLoader cl) {
+                  try {
+                      Class<?> bq = Class.forName("com.android.server.am.BroadcastQueue", false, cl);
+                      Class<?> br = Class.forName("com.android.server.am.BroadcastRecord", false, cl);
+                      Class<?> stub = Class.forName("com.android.server.am.BroadcastQueueModernStubImpl", false, cl);
+                      Field fCaller = br.getDeclaredField("callerPackage");
+                      fCaller.setAccessible(true);
+                      Field fIntent = br.getDeclaredField("intent");
+                      fIntent.setAccessible(true);
+                      Method m = stub.getDeclaredMethod(
+                              "checkApplicationAutoStart", bq, br, android.content.pm.ResolveInfo.class);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          Object rec = chain.getArg(1);
+                          boolean pass = false;
+                          try {
+                              Object caller = fCaller.get(rec);
+                              Object intentObj = fIntent.get(rec);
+                              if (GMS.equals(caller) && intentObj instanceof Intent
+                                      && C2DM_RECEIVE.equals(((Intent) intentObj).getAction())) {
+                                  pass = true;
+                              }
+                          } catch (Throwable t) {
+                              logError("checkApplicationAutoStart", t);
+                          }
+                          if (pass) return Boolean.TRUE;
+                          return chain.proceed();
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("BroadcastQueueModernStubImpl.checkApplicationAutoStart", t);
+                  }
+              }
+
+              // ================= ProcessPolicy.getWhiteList =================
+              private void hookProcessPolicy(ClassLoader cl) {
+                  try {
+                      Method m = Class.forName("com.android.server.am.ProcessPolicy", false, cl)
+                              .getDeclaredMethod("getWhiteList", int.class);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          Object result = chain.proceed();
+                          Object flagObj = chain.getArg(0);
+                          if (flagObj instanceof Integer && (((Integer) flagObj) & 1) != 0 && result instanceof List) {
+                              List<Object> list = (List<Object>) result;
+                              if (!list.contains(GMS)) list.add(GMS);
+                              if (!list.contains(GMS_PERSISTENT)) list.add(GMS_PERSISTENT);
+                          }
+                          return result;
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("ProcessPolicy.getWhiteList", t);
+                  }
+              }
+
+              // ================= AMS broadcastIntent：C2DM 临免 + 前台标志 =================
+              private void hookAmsBroadcast(ClassLoader cl) {
+                  try {
+                      Class<?> ams = Class.forName("com.android.server.am.ActivityManagerService", false, cl);
+                      String wantName = Build.VERSION.SDK_INT >= 31
+                              ? "broadcastIntentWithFeature" : "broadcastIntent";
+                      Method m = findMethodWithIntentParam(ams, wantName);
+                      if (m == null) return;
+                      int intentIdx = indexOfIntentParam(m);
+                      if (intentIdx < 0) return;
+
+                      Class<?> iapp = Class.forName("android.app.IApplicationThread", false, cl);
+                      Method mGetRecord = Build.VERSION.SDK_INT >= 31
+                              ? ams.getDeclaredMethod("getRecordForAppLOSP", iapp)
+                              : ams.getDeclaredMethod("getRecordForAppLocked", iapp);
+                      Class<?> pr = Class.forName("com.android.server.am.ProcessRecord", false, cl);
+                      Field fInfo = pr.getDeclaredField("info");
+                      fInfo.setAccessible(true);
+                      Field fCtx = ams.getDeclaredField("mContext");
+                      fCtx.setAccessible(true);
+
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          Object intentObj = chain.getArg(intentIdx);
+                          if (intentObj instanceof Intent
+                                  && C2DM_RECEIVE.equals(((Intent) intentObj).getAction())) {
+                              Intent intent = (Intent) intentObj;
+                              try {
+                                  Object caller = getInvoker(mGetRecord).invoke(chain.getThisObject(),
+                                          new Object[]{chain.getArg(0)});
+                                  Object appInfo = caller == null ? null : fInfo.get(caller);
+                                  if (appInfo instanceof ApplicationInfo
+                                          && GMS.equals(((ApplicationInfo) appInfo).packageName)) {
+                                      if (Build.VERSION.SDK_INT >= 31) {
+                                          String pkg = intent.getPackage();
+                                          if (pkg != null) {
+                                              Object ctxObj = fCtx.get(chain.getThisObject());
+                                              if (ctxObj instanceof Context) {
+                                                  if (powerExemptionManager == null) {
+                                                      powerExemptionManager = new PowerExemptionManager((Context) ctxObj);
+                                                  }
+                                                  powerExemptionManager.addToTemporaryAllowList(
+                                                          pkg, 0x66, "GOOGLE_C2DM", 2000L);
+                                              }
+                                          }
+                                      }
+                                      if ((intent.getFlags() & 0x20) == 0) intent.addFlags(0x20);
+                                  }
+                              } catch (Throwable t) {
+                                  log(Log.ERROR, TAG, "Failed in AMS broadcast handling: " + t);
+                              }
+                          }
+                          return chain.proceed();
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("ActivityManagerService.broadcastIntent", t);
+                  }
+              }
+
+              private static Method findMethodWithIntentParam(Class<?> cls, String name) {
+                  Method best = null;
+                  for (Method m : cls.getDeclaredMethods()) {
+                      if (m.getName().equals(name)) {
+                          for (Class<?> p : m.getParameterTypes()) {
+                              if (p == Intent.class) {
+                                  if (best == null || m.getParameterCount() > best.getParameterCount()) {
+                                      best = m;
+                                  }
+                                  break;
+                              }
+                          }
+                      }
+                  }
+                  return best;
+              }
+
+              private static int indexOfIntentParam(Method m) {
+                  Class<?>[] ps = m.getParameterTypes();
+                  for (int i = 0; i < ps.length; i++) {
+                      if (ps[i] == Intent.class) return i;
+                  }
+                  return -1;
+              }
+          }
+          JAVA_EOF
+
+      # ---------- 注册第二入口 + 调整 module.prop/scope.list ----------
+      - name: Register entry and patch xposed metadata
+        run: |
+          set -euo pipefail
+          XD="src/app/src/main/resources/META-INF/xposed"
+
+          # java_init.list：追加 HyperGmsEntry
+          printf 'com.kooritea.fcmfix.hypergms.HyperGmsEntry\n' >> "$XD/java_init.list"
+
+          # module.prop：minApiVersion 100 -> 101（HyperGmsEntry 用到 getInvoker）
+          sed -i 's/^minApiVersion=.*/minApiVersion=101/' "$XD/module.prop"
+
+          # scope.list：补充 com.google.android.gms（ReconnectManagerFix 需要）
+          grep -q '^com.google.android.gms$' "$XD/scope.list" || \
+            printf 'com.google.android.gms\n' >> "$XD/scope.list"
+
+          echo "--- java_init.list ---"; cat "$XD/java_init.list"
+          echo "--- module.prop ---";    cat "$XD/module.prop"
+          echo "--- scope.list ---";     cat "$XD/scope.list"
+
+      # ---------- 用 fcmfix 自带构建栈编译 ----------
+      - name: Build with upstream gradle wrapper
+        run: |
+          set -euo pipefail
+          cd src
+          ./gradlew :app:assembleRelease --no-daemon
+          cd ..
+          ls -l src/app/build/outputs/apk/release/
+
+      # ---------- keystore（缓存保证覆盖升级签名一致） ----------
+      - name: Load keystore cache
+        id: cache-keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.hypergms
+          key: hypergms-merge-keystore-v1
+
+      - name: Prepare keystore
+        run: |
+          set -euo pipefail
+          KEYSTORE_DIR="$HOME/.hypergms"
+          mkdir -p "$KEYSTORE_DIR"
+          if [ ! -f "$KEYSTORE_DIR/merged.jks" ]; then
+            keytool -genkeypair -v -keystore "$KEYSTORE_DIR/merged.jks" \
+              -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
+              -dname "CN=merged-hypergms,C=CN" >/dev/null 2>&1
+          fi
+
+      # ---------- 对齐 + 签名（V1+V2+V3） ----------
+      - name: Align and sign
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          [ -d "$BT" ] || BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)"
+
+          "$BT/zipalign" -f -p 4 \
+            src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
+
+          "$BT/apksigner" sign \
+            --ks "$HOME/.hypergms/merged.jks" --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEYSTORE_ALIAS" \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out fcmfix_hypergms_merged.apk merged-aligned.apk
+
+      # ---------- 验证产物 ----------
+      - name: Verify merged APK
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
+            fcmfix_hypergms_merged.apk | head -5 || \
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs \
+            fcmfix_hypergms_merged.apk | head -5
+          echo "--- java_init.list in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
+          echo "--- module.prop in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/module.prop
+          echo "--- scope.list in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/scope.list
+          ls -l fcmfix_hypergms_merged.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fcmfix-hypergms-merged
+          path: fcmfix_hypergms_merged.apk
+          if-no-files-found: error
