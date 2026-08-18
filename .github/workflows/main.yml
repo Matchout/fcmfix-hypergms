@@ -1,15 +1,17 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 源码级合并构建（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v3（libxposed API 101）
 # -------------------------------------------------------------
-# 原理：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry.java
-#       （澎湃 GMS 系统级保活 10 组 hook）→ java_init.list 注册
-#       第二入口 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）编译
-# 产物：fcmfix_hypergms_merged.apk（V1+V2+V3，API 101）
-# 使用：
-#   - push 到任意仓库（可为空仓库，构建不依赖仓库文件）
-#   - 或 Actions → Run workflow（可指定上游 ref，默认 master）
-#   - 安装前必须卸载旧版 fcmfix（签名不同）
-#   - LSPosed 启用后勾选：system / com.miui.powerkeeper / com.google.android.gms
+# 特性：
+#   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
+#   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
+#   3. UI 状态卡：hooks 安装数 + 命中计数 + 最近命中时间
+#   4. 包名更换：com.kooritea.fcmfix -> com.hypergms.fcmfix
+#      （LSPosed 视为全新模块，可与官方版共存）
+# 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
+#       rename/patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
+# 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
+# 安装：卸载旧 fcmfix → 安装 → LSPosed 启用并勾选
+#       system / com.miui.powerkeeper / com.google.android.gms → 重启
 # =============================================================
 name: Build Merged FCMFix-HyperGMS
 
@@ -54,7 +56,7 @@ jobs:
             https://github.com/kooritea/fcmfix.git src
           ls src/app/src/main/java/com/kooritea/fcmfix/
 
-      # ---------- 注入 HyperGmsEntry（澎湃 GMS 系统级保活） ----------
+      # ---------- 注入 HyperGmsEntry（澎湃保活 + 状态上报） ----------
       - name: Inject HyperGmsEntry source
         run: |
           set -euo pipefail
@@ -67,12 +69,15 @@ jobs:
           import android.content.pm.ApplicationInfo;
           import android.os.Build;
           import android.os.Bundle;
+          import android.provider.Settings;
           import android.util.Log;
 
           import java.lang.reflect.Field;
           import java.lang.reflect.Method;
           import java.util.Arrays;
+          import java.util.LinkedHashMap;
           import java.util.List;
+          import java.util.Map;
 
           import io.github.libxposed.api.XposedModule;
           import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
@@ -80,10 +85,10 @@ jobs:
 
           /**
            * HyperGMS KeepAlive — HyperOS 系统级 GMS/FCM 保活入口。
-           * 移植自 io.github.howard20181.hyperos.fcmlive (HyperOS_FCM_Live)，
+           * 移植自 io.github.howard20181.hyperos.fcmlive (HyperOS_FCM_Live)。
            * 与 fcmfix 的 XposedMain 并存（java_init.list 第二入口），零耦合。
-           * 作用域：system_server + com.miui.powerkeeper。
-           * PowerExemptionManager 为 hidden API，全部走反射，不引 stub。
+           * 状态经 Settings.Global 上报给模块 UI（hypergms_status_sys / _pk）。
+           * PowerExemptionManager 为 hidden API，全部走反射。
            */
           @SuppressWarnings("unchecked")
           public final class HyperGmsEntry extends XposedModule {
@@ -98,19 +103,30 @@ jobs:
                       "com.google.android.intent.action.GCM_RECONNECT",
                       "com.google.android.gcm.DISCONNECTED");
 
-              private Object powerExemptionManager; // android.os.PowerExemptionManager（hidden API，反射调用）
-              private int installedCount;
+              private Object powerExemptionManager; // hidden API，反射调用
+              private int installedCount;      // system_server 侧安装数
+              private int installedPkCount;    // powerkeeper 侧安装数
+              private int installedCurrent;    // 当前进程安装数
+              private String statusKey = "hypergms_status_sys";
+              private final Map<String, Integer> hits = new LinkedHashMap<>();
+              private long lastHitTs;
+              private long lastWriteTs;
+              private Context sysContext;
 
               @Override
               public void onPackageReady(PackageReadyParam param) {
                   if (!param.isFirstPackage()) return;
                   if (!"com.miui.powerkeeper".equals(param.getPackageName())) return;
+                  statusKey = "hypergms_status_pk";
                   hookPowerkeeper(param.getClassLoader());
-                  log(Log.INFO, TAG, "HyperGMS injected into powerkeeper, hooks=" + installedCount);
+                  installedCurrent = installedPkCount;
+                  writeStatus(true);
+                  log(Log.INFO, TAG, "HyperGMS injected into powerkeeper, hooks=" + installedPkCount);
               }
 
               @Override
               public void onSystemServerStarting(SystemServerStartingParam param) {
+                  statusKey = "hypergms_status_sys";
                   ClassLoader cl = param.getClassLoader();
                   hookGreeze(cl);
                   hookDomesticPolicy(cl);
@@ -119,7 +135,59 @@ jobs:
                   hookCheckAutoStart(cl);
                   hookProcessPolicy(cl);
                   hookAmsBroadcast(cl);
+                  installedCurrent = installedCount;
+                  writeStatus(true);
                   log(Log.INFO, TAG, "HyperGMS injected into system_server, hooks=" + installedCount);
+              }
+
+              // ================= 状态上报（Settings.Global 供模块 UI 轮询） =================
+              private void hit(String key) {
+                  synchronized (hits) {
+                      hits.put(key, hits.getOrDefault(key, 0) + 1);
+                  }
+                  lastHitTs = System.currentTimeMillis();
+                  if (System.currentTimeMillis() - lastWriteTs > 10000) {
+                      writeStatus(false);
+                  }
+              }
+
+              private void writeStatus(boolean force) {
+                  long now = System.currentTimeMillis();
+                  if (!force && now - lastWriteTs < 5000) return;
+                  lastWriteTs = now;
+                  Context ctx = getSysContext();
+                  if (ctx == null) return;
+                  try {
+                      StringBuilder sb = new StringBuilder("{\"installed\":").append(installedCurrent)
+                              .append(",\"ts\":").append(lastHitTs).append(",\"hits\":{");
+                      synchronized (hits) {
+                          boolean first = true;
+                          for (Map.Entry<String, Integer> e : hits.entrySet()) {
+                              if (!first) sb.append(',');
+                              sb.append('"').append(e.getKey()).append("\":").append(e.getValue());
+                              first = false;
+                          }
+                      }
+                      sb.append("}}");
+                      Settings.Global.putString(ctx.getContentResolver(), statusKey, sb.toString());
+                  } catch (Throwable t) {
+                      // 无写权限（powerkeeper 或非 system_server）时静默
+                  }
+              }
+
+              private Context getSysContext() {
+                  if (sysContext != null) return sysContext;
+                  try {
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Object thread = at.getMethod("currentActivityThread").invoke(null);
+                      if (thread != null) {
+                          Object ctx = at.getMethod("getSystemContext").invoke(thread);
+                          if (ctx instanceof Context) sysContext = (Context) ctx;
+                      }
+                  } catch (Throwable t) {
+                      log(Log.ERROR, TAG, "getSystemContext failed: " + t);
+                  }
+                  return sysContext;
               }
 
               private void logError(String section, Throwable t) {
@@ -135,9 +203,10 @@ jobs:
                       hook(m).intercept(chain -> {
                           Object[] args = chain.getArgs().toArray();
                           args[2] = "ACCEPT";
+                          hit("netdAccept");
                           return chain.proceed(args);
                       });
-                      installedCount++;
+                      installedPkCount++;
                   } catch (Throwable t) {
                       logError("NetdExecutor.initGmsChain", t);
                   }
@@ -152,9 +221,10 @@ jobs:
                               hook(m).intercept(chain -> {
                                   Object[] args = chain.getArgs().toArray();
                                   args[0] = Boolean.FALSE;
+                                  hit("gmsObserver");
                                   return chain.proceed(args);
                               });
-                              installedCount++;
+                              installedPkCount++;
                           } catch (Throwable t) {
                               logError("GmsObserver." + name, t);
                           }
@@ -171,11 +241,14 @@ jobs:
                           Object result = chain.proceed();
                           if (result instanceof List) {
                               List<Object> list = (List<Object>) result;
-                              if (!list.contains(GMS)) list.add(GMS);
+                              if (!list.contains(GMS)) {
+                                  list.add(GMS);
+                                  hit("dozeWhiteList");
+                              }
                           }
                           return result;
                       });
-                      installedCount++;
+                      installedPkCount++;
                   } catch (Throwable t) {
                       logError("getDozeWhiteListApps", t);
                   }
@@ -214,7 +287,10 @@ jobs:
                               boolean pass1 = GMS.equals(pkg1) && C2DM_RECEIVE.equals(action);
                               boolean pass2 = (GMS.equals(callee) || GMS_PERSISTENT.equals(callee))
                                       && action != null && GMS_ACTIONS.contains(action);
-                              if (pass1 || pass2) return Boolean.TRUE;
+                              if (pass1 || pass2) {
+                                  hit("isAllowBroadcast");
+                                  return Boolean.TRUE;
+                              }
                               return chain.proceed();
                           });
                           installedCount++;
@@ -227,7 +303,10 @@ jobs:
                           deoptimize(m);
                           hook(m).intercept(chain -> {
                               Object a = chain.getArg(0);
-                              if (a instanceof String && GMS_ACTIONS.contains(a)) return Boolean.FALSE;
+                              if (a instanceof String && GMS_ACTIONS.contains(a)) {
+                                  hit("deferGreeze");
+                                  return Boolean.FALSE;
+                              }
                               return chain.proceed();
                           });
                           installedCount++;
@@ -241,6 +320,7 @@ jobs:
                           hook(m).intercept(chain -> {
                               Object[] args = chain.getArgs().toArray();
                               args[0] = Boolean.FALSE;
+                              hit("triggerLimit");
                               return chain.proceed(args);
                           });
                           installedCount++;
@@ -258,7 +338,10 @@ jobs:
                       Method m = Class.forName("com.miui.server.greeze.DomesticPolicyManager", false, cl)
                               .getDeclaredMethod("deferBroadcast", String.class);
                       deoptimize(m);
-                      hook(m).intercept(chain -> Boolean.FALSE);
+                      hook(m).intercept(chain -> {
+                          hit("deferDomestic");
+                          return Boolean.FALSE;
+                      });
                       installedCount++;
                   } catch (Throwable t) {
                       logError("DomesticPolicyManager.deferBroadcast", t);
@@ -288,7 +371,9 @@ jobs:
                               Object result = chain.proceed();
                               try {
                                   Object value = f.get(chain.getThisObject());
-                                  if (value instanceof List) ((List<Object>) value).remove(GMS);
+                                  if (value instanceof List) {
+                                      if (((List<Object>) value).remove(GMS)) hit("blacklistRemove");
+                                  }
                               } catch (Throwable t) {
                                   logError(section, t);
                               }
@@ -328,7 +413,10 @@ jobs:
                           } catch (Throwable t) {
                               logError("checkApplicationAutoStart", t);
                           }
-                          if (pass) return Boolean.TRUE;
+                          if (pass) {
+                              hit("checkAutoStart");
+                              return Boolean.TRUE;
+                          }
                           return chain.proceed();
                       });
                       installedCount++;
@@ -348,8 +436,16 @@ jobs:
                           Object flagObj = chain.getArg(0);
                           if (flagObj instanceof Integer && (((Integer) flagObj) & 1) != 0 && result instanceof List) {
                               List<Object> list = (List<Object>) result;
-                              if (!list.contains(GMS)) list.add(GMS);
-                              if (!list.contains(GMS_PERSISTENT)) list.add(GMS_PERSISTENT);
+                              boolean changed = false;
+                              if (!list.contains(GMS)) {
+                                  list.add(GMS);
+                                  changed = true;
+                              }
+                              if (!list.contains(GMS_PERSISTENT)) {
+                                  list.add(GMS_PERSISTENT);
+                                  changed = true;
+                              }
+                              if (changed) hit("whiteListInject");
                           }
                           return result;
                       });
@@ -392,11 +488,13 @@ jobs:
                                   Object appInfo = caller == null ? null : fInfo.get(caller);
                                   if (appInfo instanceof ApplicationInfo
                                           && GMS.equals(((ApplicationInfo) appInfo).packageName)) {
+                                      hit("c2dmAllowlist");
                                       if (Build.VERSION.SDK_INT >= 31) {
                                           String pkg = intent.getPackage();
                                           if (pkg != null) {
                                               Object ctxObj = fCtx.get(chain.getThisObject());
                                               if (ctxObj instanceof Context) {
+                                                  if (sysContext == null) sysContext = (Context) ctxObj;
                                                   if (powerExemptionManager == null) {
                                                       Class<?> pem = Class.forName("android.os.PowerExemptionManager");
                                                       powerExemptionManager = pem.getConstructor(Context.class)
@@ -450,19 +548,161 @@ jobs:
           }
           JAVA_EOF
 
+      # ---------- 包名更换 + MainActivity 状态卡注入 ----------
+      - name: Rename package and inject status card
+        run: |
+          set -euo pipefail
+          cat > patch.py <<'PY_EOF'
+          import re, pathlib
+
+          OLD = "com.kooritea.fcmfix"
+          NEW = "com.hypergms.fcmfix"
+          root = pathlib.Path("src")
+
+          # ---- 1) applicationId ----
+          bg = root / "app/build.gradle"
+          t = bg.read_text()
+          t2 = t.replace('applicationId "com.kooritea.fcmfix"', 'applicationId "com.hypergms.fcmfix"')
+          assert t2 != t, "applicationId anchor not found"
+          bg.write_text(t2)
+          print("patched app/build.gradle")
+
+          # ---- 2) Manifest authorities ----
+          am = root / "app/src/main/AndroidManifest.xml"
+          t = am.read_text()
+          t = t.replace('android:authorities="com.kooritea.fcmfix.XposedService"',
+                        'android:authorities="com.hypergms.fcmfix.XposedService"')
+          t = t.replace('android:authorities="com.kooritea.fcmfix.androidx-startup"',
+                        'android:authorities="com.hypergms.fcmfix.androidx-startup"')
+          am.write_text(t)
+          print("patched AndroidManifest.xml")
+
+          # ---- 3) Java 字符串字面量（精确包名 + 广播 action）----
+          for java in (root / "app/src/main/java").rglob("*.java"):
+              t = java.read_text()
+              o = t
+              t = t.replace('"' + OLD + '"', '"' + NEW + '"')
+              t = t.replace('"' + OLD + '.update.config"', '"' + NEW + '.update.config"')
+              t = t.replace('"' + OLD + '.log"', '"' + NEW + '.log"')
+              if t != o:
+                  java.write_text(t)
+                  print("patched", java.relative_to(root))
+
+          # ---- 4) MainActivity：注入 HyperGMS 状态卡 ----
+          p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
+          t = p.read_text()
+          t = t.replace("package com.kooritea.fcmfix;",
+                        "package com.kooritea.fcmfix;\nimport android.provider.Settings;")
+
+          anchor1 = "JSONObject config = new JSONObject();"
+          assert t.count(anchor1) == 1, "field anchor not found"
+          idx = t.index(anchor1) + len(anchor1)
+          status_block = '''
+              private TextView hypergmsStatus;
+              private final Handler hypergmsHandler = new Handler();
+
+              private void initHyperGmsStatusView() {
+                  try {
+                      View parentView = findViewById(R.id.progress_bar).getParent();
+                      if (parentView instanceof ViewGroup && !(parentView instanceof RecyclerView)) {
+                          ViewGroup vg = (ViewGroup) parentView;
+                          hypergmsStatus = new TextView(this);
+                          hypergmsStatus.setTextSize(13);
+                          hypergmsStatus.setPadding(dp(12), dp(10), dp(12), dp(10));
+                          hypergmsStatus.setTextColor(0xFF000000);
+                          hypergmsStatus.setBackgroundColor(0xFFE8F0FE);
+                          vg.addView(hypergmsStatus, 0);
+                      }
+                      refreshHyperGmsStatus();
+                      hypergmsHandler.postDelayed(statusRunnable, 2000);
+                  } catch (Throwable e) {
+                      Log.e("HyperGMS", "init status view failed: " + e);
+                  }
+              }
+
+              private final Runnable statusRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      refreshHyperGmsStatus();
+                      hypergmsHandler.postDelayed(this, 2000);
+                  }
+              };
+
+              private void refreshHyperGmsStatus() {
+                  if (hypergmsStatus == null) return;
+                  String sys = null;
+                  String pk = null;
+                  try {
+                      sys = Settings.Global.getString(getContentResolver(), "hypergms_status_sys");
+                      pk = Settings.Global.getString(getContentResolver(), "hypergms_status_pk");
+                  } catch (Throwable ignored) {
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  boolean any = false;
+                  if (sys != null && !sys.isEmpty()) {
+                      try {
+                          JSONObject o = new JSONObject(sys);
+                          sb.append("HyperGMS·system ").append(o.optInt("installed", -1)).append("/9");
+                          appendHits(sb, o.optJSONObject("hits"));
+                          long ts = o.optLong("ts", 0);
+                          if (ts > 0) {
+                              long age = (System.currentTimeMillis() - ts) / 1000;
+                              sb.append(" · 最近命中 ").append(age < 90 ? age + "s前" : (age / 60) + "min前");
+                          }
+                          any = true;
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  if (pk != null && !pk.isEmpty()) {
+                      try {
+                          JSONObject o = new JSONObject(pk);
+                          if (any) sb.append("\\n");
+                          sb.append("HyperGMS·powerkeeper ").append(o.optInt("installed", -1)).append("/5");
+                          appendHits(sb, o.optJSONObject("hits"));
+                          any = true;
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  if (!any) {
+                      sb.append("HyperGMS: 等待 system_server 上报…\\n（确认 LSPosed 已勾选 system 作用域并重启）");
+                  }
+                  hypergmsStatus.setText(sb.toString());
+              }
+
+              private static void appendHits(StringBuilder sb, JSONObject hits) {
+                  if (hits == null || hits.length() == 0) return;
+                  sb.append("\\n");
+                  java.util.Iterator<String> it = hits.keys();
+                  while (it.hasNext()) {
+                      String k = it.next();
+                      sb.append(k).append("=").append(hits.optInt(k, 0)).append("  ");
+                  }
+              }
+
+              private int dp(int v) {
+                  return Math.round(getResources().getDisplayMetrics().density * v);
+              }
+          '''
+          t = t[:idx] + status_block + t[idx:]
+
+          anchor2 = "setContentView(R.layout.activity_main);"
+          assert t.count(anchor2) == 1, "onCreate anchor not found"
+          idx = t.index(anchor2) + len(anchor2)
+          t = t[:idx] + "\n        initHyperGmsStatusView();" + t[idx:]
+
+          p.write_text(t)
+          print("patched MainActivity.java (status card)")
+          PY_EOF
+          python3 patch.py
+
       # ---------- 注册第二入口 + 调整 module.prop/scope.list ----------
       - name: Register entry and patch xposed metadata
         run: |
           set -euo pipefail
           XD="src/app/src/main/resources/META-INF/xposed"
 
-          # java_init.list：追加 HyperGmsEntry
           printf 'com.kooritea.fcmfix.hypergms.HyperGmsEntry\n' >> "$XD/java_init.list"
-
-          # module.prop：minApiVersion 100 -> 101（HyperGmsEntry 用到 getInvoker）
           sed -i 's/^minApiVersion=.*/minApiVersion=101/' "$XD/module.prop"
-
-          # scope.list：补充 com.google.android.gms（ReconnectManagerFix 需要）
           grep -q '^com.google.android.gms$' "$XD/scope.list" || \
             printf 'com.google.android.gms\n' >> "$XD/scope.list"
 
@@ -519,7 +759,10 @@ jobs:
         run: |
           set -euo pipefail
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -5
+          echo "--- package ---"
+          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|^application-label" | head -3
+          echo "--- certs ---"
+          "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
           echo "--- java_init.list in APK ---"
           unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
           echo "--- module.prop in APK ---"
