@@ -1,14 +1,16 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v3.1（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
 #   3. UI 状态卡（重写布局，无重叠）：hooks 安装数 + 命中计数 +
 #      最近命中时间
-#   4. 包名更换：com.kooritea.fcmfix -> com.hypergms.fcmfix
+#   4. 包名：com.kooritea.fcmfix（恢复原包名，保证 XposedService
+#      配置通道正常；安装前需卸载官方 fcmfix）
+#   5. 版本号提升 53->20260818，抑制 LSPosed 模块仓库更新提示
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
-#       rename/patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
+#       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
 # 安装：卸载旧 fcmfix → 安装 → LSPosed 启用并勾选
 #       system / com.miui.powerkeeper / com.google.android.gms → 重启
@@ -541,47 +543,27 @@ jobs:
           }
           JAVA_EOF
 
-      # ---------- 包名更换 + 布局重写 + MainActivity 状态卡 ----------
-      - name: Rename package, rewrite layout, inject status card
+      # ---------- 版本提升 + 布局重写 + MainActivity 状态卡 ----------
+      - name: Patch version, rewrite layout, inject status card
         run: |
           set -euo pipefail
           cat > patch.py <<'PY_EOF'
           import re, pathlib
 
-          OLD = "com.kooritea.fcmfix"
-          NEW = "com.hypergms.fcmfix"
           root = pathlib.Path("src")
 
-          # ---- 1) applicationId ----
+          # ---- 1) 版本号提升（抑制 LSPosed 模块仓库更新提示）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('applicationId "com.kooritea.fcmfix"', 'applicationId "com.hypergms.fcmfix"')
-          assert t2 != t, "applicationId anchor not found"
+          t2 = t.replace('versionCode 53', 'versionCode 20260818')
+          assert t2 != t, "versionCode anchor not found"
+          t = t2
+          t2 = t.replace('versionName "dev"', 'versionName "20260818-hypergms"')
+          assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle")
+          print("patched app/build.gradle: versionCode=20260818 versionName=20260818-hypergms")
 
-          # ---- 2) Manifest authorities ----
-          am = root / "app/src/main/AndroidManifest.xml"
-          t = am.read_text()
-          t = t.replace('android:authorities="com.kooritea.fcmfix.XposedService"',
-                        'android:authorities="com.hypergms.fcmfix.XposedService"')
-          t = t.replace('android:authorities="com.kooritea.fcmfix.androidx-startup"',
-                        'android:authorities="com.hypergms.fcmfix.androidx-startup"')
-          am.write_text(t)
-          print("patched AndroidManifest.xml")
-
-          # ---- 3) Java 字符串字面量（精确包名 + 广播 action）----
-          for java in (root / "app/src/main/java").rglob("*.java"):
-              t = java.read_text()
-              o = t
-              t = t.replace('"' + OLD + '"', '"' + NEW + '"')
-              t = t.replace('"' + OLD + '.update.config"', '"' + NEW + '.update.config"')
-              t = t.replace('"' + OLD + '.log"', '"' + NEW + '.log"')
-              if t != o:
-                  java.write_text(t)
-                  print("patched", java.relative_to(root))
-
-          # ---- 4) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
+          # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
           new_layout = '''<?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -619,7 +601,7 @@ jobs:
           ly.write_text(new_layout)
           print("rewrote activity_main.xml (vertical header)")
 
-          # ---- 5) MainActivity：注入 HyperGMS 状态卡逻辑（findViewById 方式）----
+          # ---- 3) MainActivity：注入 HyperGMS 状态卡逻辑（findViewById）----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
           t = t.replace("package com.kooritea.fcmfix;",
@@ -777,8 +759,8 @@ jobs:
         run: |
           set -euo pipefail
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          echo "--- package ---"
-          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|^application-label" | head -3
+          echo "--- package / version ---"
+          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|application-label:|versionCode|versionName" | head -5
           echo "--- certs ---"
           "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
           echo "--- java_init.list in APK ---"
