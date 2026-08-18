@@ -603,7 +603,7 @@ jobs:
 
               private void initHyperGmsStatusView() {
                   try {
-                      View parentView = findViewById(R.id.progress_bar).getParent();
+                      android.view.ViewParent parentView = findViewById(R.id.progress_bar).getParent();
                       if (parentView instanceof ViewGroup && !(parentView instanceof RecyclerView)) {
                           ViewGroup vg = (ViewGroup) parentView;
                           hypergmsStatus = new TextView(this);
