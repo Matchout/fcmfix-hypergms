@@ -67,7 +67,6 @@ jobs:
           import android.content.pm.ApplicationInfo;
           import android.os.Build;
           import android.os.Bundle;
-          import android.os.PowerExemptionManager;
           import android.util.Log;
 
           import java.lang.reflect.Field;
@@ -84,6 +83,7 @@ jobs:
            * 移植自 io.github.howard20181.hyperos.fcmlive (HyperOS_FCM_Live)，
            * 与 fcmfix 的 XposedMain 并存（java_init.list 第二入口），零耦合。
            * 作用域：system_server + com.miui.powerkeeper。
+           * PowerExemptionManager 为 hidden API，全部走反射，不引 stub。
            */
           @SuppressWarnings("unchecked")
           public final class HyperGmsEntry extends XposedModule {
@@ -98,7 +98,7 @@ jobs:
                       "com.google.android.intent.action.GCM_RECONNECT",
                       "com.google.android.gcm.DISCONNECTED");
 
-              private PowerExemptionManager powerExemptionManager;
+              private Object powerExemptionManager; // android.os.PowerExemptionManager（hidden API，反射调用）
               private int installedCount;
 
               @Override
@@ -398,10 +398,14 @@ jobs:
                                               Object ctxObj = fCtx.get(chain.getThisObject());
                                               if (ctxObj instanceof Context) {
                                                   if (powerExemptionManager == null) {
-                                                      powerExemptionManager = new PowerExemptionManager((Context) ctxObj);
+                                                      Class<?> pem = Class.forName("android.os.PowerExemptionManager");
+                                                      powerExemptionManager = pem.getConstructor(Context.class)
+                                                              .newInstance((Context) ctxObj);
                                                   }
-                                                  powerExemptionManager.addToTemporaryAllowList(
-                                                          pkg, 0x66, "GOOGLE_C2DM", 2000L);
+                                                  powerExemptionManager.getClass().getMethod(
+                                                          "addToTemporaryAllowList",
+                                                          String.class, int.class, String.class, long.class)
+                                                          .invoke(powerExemptionManager, pkg, 0x66, "GOOGLE_C2DM", 2000L);
                                               }
                                           }
                                       }
