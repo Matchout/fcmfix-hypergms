@@ -1,21 +1,21 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.5（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.6（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
-#   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
-#   3. 新增：CN GMS Unlocker 合入 —— hook SystemConfig 移除
-#      cn.google.services / com.google.android.feature.services_updater
-#      标志，让 GMS 以全球版身份运行（与保活/重连互补）
-#   4. UI 状态卡（重写布局+重排文案）：中文标签 + 系统/省电分组 +
-#      🟢/⚠ 健康状态 + 非零计数 + 最近命中，可读性大幅提升
-#   5. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
-#   6. 版本号：26082202 / "260822-r2"（YYMMDD-批次，一眼识别修复版）
-#   7. 日志净化：A. triggerGMSLimitAction INFO 静默
-#                 B. PowerkeeperFix 判空
-#                 C. ReconnectManagerFix 诊断按钮 try/catch
-#                 D. updateConfig 前置 ensureDefaultConfigValues
-#   8. 配置持久化修复 E：onCreate 快速加载 + onResume 重载 + 菜单刷新
+#   2. HyperGMS 澎湃保活（Greeze/AMS/ProcessPolicy/黑名单）+ CN GMS
+#      Unlocker（SystemConfig 国行标志移除），运气时让 GMS 全球版+常驻
+#   3. UI 状态卡（中文分组 + 🟢/✓ 健康状态 + 非零计数 + 最近命中）
+#   4. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
+#   5. 版本号：26082204 / "260822-r4"（YYMMDD-批次，一眼识别修复版）
+#   6. v4.6 修复：
+#      F. 勾选竞态——配置加载成功后重建 Adapter（onServiceBind +
+#         reloadConfigNow 两处），修复"升级/冷启动勾选被清空"
+#      G. app_item.xml 弹性布局——应用名/包名 weight=1 省略号，
+#         "包含FCM"徽标固定不被挤掉
+#      H. 状态卡 ✓ 阈值 10→9（本 ROM 无 triggerGMSLimitAction，
+#         9/10 即满配）+ inst==9 时顶行加"（ROM缺1项·正常）"
+#   7. 既有：日志净化 A/B/C/D + 配置持久化 E + @Override 锚点修复
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -537,39 +537,30 @@ jobs:
                       Method removeFeature = sc.getDeclaredMethod("removeFeature", String.class);
                       removeFeature.setAccessible(true);
                       boolean hooked = false;
-                      // 构造完成后移除一次
                       for (Constructor<?> ctor : sc.getDeclaredConstructors()) {
                           ctor.setAccessible(true);
                           deoptimize(ctor);
                           hook(ctor).intercept(chain -> {
                               Object result = chain.proceed();
                               Object self = chain.getThisObject();
-                              if (self != null) {
-                                  removeCnFlags(removeFeature, self);
-                              }
+                              if (self != null) removeCnFlags(removeFeature, self);
                               return result;
                           });
                           hooked = true;
                       }
-                      // getAvailableFeatures 返回前再补一次（防标志被后置注入）
                       for (Method m : sc.getDeclaredMethods()) {
                           if ("getAvailableFeatures".equals(m.getName())) {
                               m.setAccessible(true);
                               deoptimize(m);
                               hook(m).intercept(chain -> {
                                   Object self = chain.getThisObject();
-                                  if (self != null) {
-                                      removeCnFlags(removeFeature, self);
-                                  }
+                                  if (self != null) removeCnFlags(removeFeature, self);
                                   return chain.proceed();
                               });
                               hooked = true;
                           }
                       }
-                      if (hooked) {
-                          installedCount++;
-                          hit("unlockCngms");
-                      }
+                      if (hooked) installedCount++;
                   } catch (Throwable t) {
                       logError("SystemConfig", t);
                   }
@@ -612,8 +603,8 @@ jobs:
           }
           JAVA_EOF
 
-      # ---------- 版本提升 + 布局重写 + 中文状态卡 + 上游补丁 + 配置持久化 ----------
-      - name: Patch version, rewrite layout, inject status card, patch upstream
+      # ---------- 版本提升 + 布局重写 + 中文状态卡 + 勾选竞态修复 + 上游补丁 ----------
+      - name: Patch version, rewrite layouts, inject status card, fix checkbox race, patch upstream
         run: |
           set -euo pipefail
           cat > patch.py <<'PY_EOF'
@@ -621,16 +612,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.5：26082202 / "260822-r2"）----
+          # ---- 1) 版本号提升（v4.6：26082204 / "260822-r4"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082202')
+          t2 = t.replace('versionCode 53', 'versionCode 26082204')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260822-r2"')
+          t2 = t.replace('versionName "dev"', 'versionName "260822-r4"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082202 versionName=260822-r2")
+          print("patched app/build.gradle: versionCode=26082204 versionName=260822-r4")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -645,6 +636,7 @@ jobs:
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
                   android:padding="12dp"
+                  android:maxLines="20"
                   android:textSize="13sp"
                   android:background="#E8F0FE"
                   android:textColor="#000000" />
@@ -670,7 +662,79 @@ jobs:
           ly.write_text(new_layout)
           print("rewrote activity_main.xml (vertical header)")
 
-          # ---- 3) MainActivity：注入中文状态卡 + 配置持久化 ----
+          # ---- 2b) 重写 app_item.xml（弹性布局：长名省略号，FCM徽标不被挤掉）----
+          ai = root / "app/src/main/res/layout/app_item.xml"
+          new_item = '''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:orientation="horizontal"
+              android:gravity="center_vertical"
+              android:padding="12dp">
+
+              <ImageView
+                  android:id="@+id/icon"
+                  android:layout_width="40dp"
+                  android:layout_height="40dp"
+                  android:contentDescription="@null" />
+
+              <LinearLayout
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:orientation="vertical"
+                  android:layout_marginStart="12dp">
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal"
+                      android:gravity="center_vertical">
+
+                      <TextView
+                          android:id="@+id/name"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:textSize="15sp"
+                          android:ellipsize="end"
+                          android:maxLines="1"
+                          android:textColor="#000000" />
+
+                      <TextView
+                          android:id="@+id/includeFcm"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:textSize="11sp"
+                          android:padding="3dp"
+                          android:marginStart="6dp"
+                          android:maxLines="1"
+                          android:background="#B3E5FC"
+                          android:textColor="#000000" />
+                  </LinearLayout>
+
+                  <TextView
+                      android:id="@+id/packageName"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textSize="12sp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#888888" />
+              </LinearLayout>
+
+              <CheckBox
+                  android:id="@+id/isAllow"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="8dp" />
+          </LinearLayout>
+          '''
+          ai.parent.mkdir(parents=True, exist_ok=True)
+          ai.write_text(new_item)
+          print("rewrote app_item.xml (flexible layout)")
+
+          # ---- 3) MainActivity：注入中文状态卡 + 勾选竞态修复 ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
           t = t.replace("package com.kooritea.fcmfix;",
@@ -701,7 +765,6 @@ jobs:
                   }
               };
 
-              // 系统侧命中 key → 中文标签
               private static final String[][] SYS_ORDER = {
                       { "c2dmAllowlist", "C2DM临免放行" },
                       { "checkAutoStart", "自启动放行" },
@@ -713,7 +776,6 @@ jobs:
                       { "triggerLimit", "GMS限流拦截" },
                       { "unlockCngms", "国行标志移除" },
               };
-              // 省电侧命中 key → 中文标签
               private static final String[][] PK_ORDER = {
                       { "netdAccept", "保活网链ACCEPT" },
                       { "gmsObserver", "闹钟/网络/锁保护" },
@@ -731,13 +793,14 @@ jobs:
                   }
                   StringBuilder sb = new StringBuilder();
                   boolean any = false;
-                  // 系统侧
                   if (sys != null && !sys.isEmpty()) {
                       try {
                           JSONObject o = new JSONObject(sys);
                           int inst = o.optInt("installed", -1);
-                          String mark = inst >= 10 ? "✓" : "⚠";
+                          // ✓ 阈值：本 ROM 无 triggerGMSLimitAction，9/10 即满配
+                          String mark = inst >= 9 ? "✓" : "⚠";
                           sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/10 ").append(mark);
+                          if (inst == 9) sb.append("（ROM缺1项·正常）");
                           sb.append(" · 省电 ").append(pkStat(pk)).append("\\n");
                           sb.append(formatHits(o.optJSONObject("hits"), SYS_ORDER, "系统命中"));
                           long ts = o.optLong("ts", 0);
@@ -755,7 +818,6 @@ jobs:
                   hypergmsStatus.setText(sb.toString());
               }
 
-              // 省电侧标题行：X/5 ✓
               private String pkStat(String pk) {
                   if (pk == null || pk.isEmpty()) return "-";
                   try {
@@ -767,7 +829,6 @@ jobs:
                   }
               }
 
-              // 渲染命中计数：只显示非零
               private String formatHits(JSONObject hits, String[][] order, String label) {
                   StringBuilder s = new StringBuilder();
                   if (hits == null || hits.length() == 0) {
@@ -788,14 +849,26 @@ jobs:
                   return s.toString();
               }
 
-              // ---- 配置持久化辅助：立即用已连接的 XposedService 加载远程配置 ----
+              // ---- 配置持久化：加载后重建 Adapter（修复勾选竞态）----
               private void reloadConfigNow() {
                   try {
                       if (xposedService != null) {
                           loadConfigFromRemotePreferences();
-                          if (appListAdapter != null) appListAdapter.notifyDataSetChanged();
+                          rebuildListAdapter();
                           invalidateOptionsMenu();
                       }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              private void rebuildListAdapter() {
+                  RecyclerView recyclerView = findViewById(R.id.recycler_view);
+                  if (recyclerView == null) return;
+                  try {
+                      appListAdapter = new AppListAdapter();
+                      recyclerView.setAdapter(appListAdapter);
+                      findViewById(R.id.progress_bar).setVisibility(View.GONE);
+                      recyclerView.setVisibility(View.VISIBLE);
                   } catch (Throwable ignored) {
                   }
               }
@@ -807,7 +880,7 @@ jobs:
           idx = t.index(anchor2) + len(anchor2)
           t = t[:idx] + "\n        initHyperGmsStatusView();\n        reloadConfigNow();" + t[idx:]
 
-          # ---- 3b) updateConfig 前置默认值（修复 "No value for xxx" JSONException）----
+          # ---- 3b) updateConfig 前置默认值（修复 "No value for xxx"）----
           assert t.count("private void updateConfig(){") == 1, "updateConfig anchor not found"
           t = t.replace("private void updateConfig(){",
                         "private void updateConfig(){\n        ensureDefaultConfigValues();")
@@ -817,13 +890,13 @@ jobs:
           t = t.replace("public boolean onCreateOptionsMenu (Menu menu){",
                         "protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n    }\n\n    @Override\n    public boolean onCreateOptionsMenu (Menu menu){")
 
-          # ---- 3d) onServiceBind 回调：绑定完成后刷新菜单/列表 ----
+          # ---- 3d) onServiceBind 回调：绑定完成后重建 Adapter + 刷新菜单 ----
           t = t.replace(
               "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }",
-              "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }\n            invalidateOptionsMenu();")
+              "loadConfigFromRemotePreferences();\n            rebuildListAdapter();\n            invalidateOptionsMenu();")
 
           p.write_text(t)
-          print("patched MainActivity.java (status card 中文版 + config persistence E + @Override fix)")
+          print("patched MainActivity.java (status card 中文 + adapter rebuild + @Override fix)")
 
           # ---- 4) PowerkeeperFix 上游空指针补丁（部分 ROM 无 Millet 类）----
           pp = root / "app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java"
