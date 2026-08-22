@@ -1,20 +1,18 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.3（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.4（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
-#   3. UI 状态卡（重写布局，无重叠）：hooks 安装数 + 命中计数 +
-#      最近命中时间
-#   4. 包名：com.kooritea.fcmfix（保证 XposedService 配置通道正常）
-#   5. 版本号提升 53->20260818，抑制 LSPosed 模块仓库更新提示
-#   6. 日志净化（GMS 26.30.61 逆向定案）：
-#      A. triggerGMSLimitAction 在部分 ROM 缺失 → INFO 静默
-#      B. PowerkeeperFix 上游空指针（Millet 类缺失）→ 判空跳过
-#      C. ReconnectManagerFix 诊断按钮（GMS Chimera 化后 getWindow
-#         结构性失效）→ try/catch 静默
-#      D. MainActivity.updateConfig 前置 ensureDefaultConfigValues，
-#         修复 "No value for xxx" JSONException（config 缺默认键）
+#   3. UI 状态卡（重写布局，无重叠）：hooks 安装数 + 命中计数 + 最近命中
+#   4. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
+#   5. 版本号 20260818，抑制模块仓库更新提示
+#   6. 日志净化：A. triggerGMSLimitAction INFO 静默
+#                 B. PowerkeeperFix 判空
+#                 C. ReconnectManagerFix 诊断按钮 try/catch
+#                 D. updateConfig 前置 ensureDefaultConfigValues
+#   7. 配置持久化修复 E：onCreate 静态服务快速加载 + onResume 重载 +
+#      菜单勾选状态即时刷新（修复"重进后勾选被重置"）
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -551,7 +549,7 @@ jobs:
           }
           JAVA_EOF
 
-      # ---------- 版本提升 + 布局重写 + 状态卡 + 上游补丁 ----------
+      # ---------- 版本提升 + 布局重写 + 状态卡 + 上游补丁 + 配置持久化 ----------
       - name: Patch version, rewrite layout, inject status card, patch upstream
         run: |
           set -euo pipefail
@@ -690,21 +688,43 @@ jobs:
                       sb.append(k).append("=").append(hits.optInt(k, 0)).append("  ");
                   }
               }
+
+              // ---- 配置持久化辅助：立即用已连接的 XposedService 加载远程配置 ----
+              private void reloadConfigNow() {
+                  try {
+                      if (xposedService != null) {
+                          loadConfigFromRemotePreferences();
+                          if (appListAdapter != null) appListAdapter.notifyDataSetChanged();
+                          invalidateOptionsMenu();
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
           '''
           t = t[:idx] + status_block + t[idx:]
 
           anchor2 = "setContentView(R.layout.activity_main);"
           assert t.count(anchor2) == 1, "onCreate anchor not found"
           idx = t.index(anchor2) + len(anchor2)
-          t = t[:idx] + "\n        initHyperGmsStatusView();" + t[idx:]
+          t = t[:idx] + "\n        initHyperGmsStatusView();\n        reloadConfigNow();" + t[idx:]
 
           # ---- 3b) updateConfig 前置默认值（修复 "No value for xxx" JSONException）----
           assert t.count("private void updateConfig(){") == 1, "updateConfig anchor not found"
           t = t.replace("private void updateConfig(){",
                         "private void updateConfig(){\n        ensureDefaultConfigValues();")
 
+          # ---- 3c) onResume：每次回到前台重载远程配置（修复重进后勾选被重置）----
+          assert t.count("protected void onResume(){") == 0, "onResume already present"
+          t = t.replace("public boolean onCreateOptionsMenu (Menu menu){",
+                        "@Override\n    protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n    }\n\n    public boolean onCreateOptionsMenu (Menu menu){")
+
+          # ---- 3d) onServiceBind 回调：绑定完成后刷新菜单/列表 ----
+          t = t.replace(
+              "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }",
+              "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }\n            invalidateOptionsMenu();")
+
           p.write_text(t)
-          print("patched MainActivity.java (status card + updateConfig default guard)")
+          print("patched MainActivity.java (status card + config persistence E)")
 
           # ---- 4) PowerkeeperFix 上游空指针补丁（部分 ROM 无 Millet 类）----
           pp = root / "app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java"
