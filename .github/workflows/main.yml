@@ -1,21 +1,17 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.6（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.6.1（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃保活（Greeze/AMS/ProcessPolicy/黑名单）+ CN GMS
-#      Unlocker（SystemConfig 国行标志移除），运气时让 GMS 全球版+常驻
+#      Unlocker（SystemConfig 国行标志移除），让 GMS 全球版+常驻
 #   3. UI 状态卡（中文分组 + 🟢/✓ 健康状态 + 非零计数 + 最近命中）
 #   4. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
-#   5. 版本号：26082204 / "260822-r4"（YYMMDD-批次，一眼识别修复版）
-#   6. v4.6 修复：
-#      F. 勾选竞态——配置加载成功后重建 Adapter（onServiceBind +
-#         reloadConfigNow 两处），修复"升级/冷启动勾选被清空"
-#      G. app_item.xml 弹性布局——应用名/包名 weight=1 省略号，
-#         "包含FCM"徽标固定不被挤掉
-#      H. 状态卡 ✓ 阈值 10→9（本 ROM 无 triggerGMSLimitAction，
-#         9/10 即满配）+ inst==9 时顶行加"（ROM缺1项·正常）"
-#   7. 既有：日志净化 A/B/C/D + 配置持久化 E + @Override 锚点修复
+#   5. 版本号：26082205 / "260822-r5"（YYMMDD-批次，一眼识别修复版）
+#   6. v4.6 修复：F.勾选竞态(重建Adapter) G.app_item弹性布局 H.✓阈值9
+#   7. v4.6.1 修复：app_item.xml 错误属性 android:marginStart →
+#      android:layout_marginStart，消除 AAPT2 资源链接失败
+#   8. 既有：日志净化 A/B/C/D + 配置持久化 E + @Override 锚点修复
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -612,16 +608,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.6：26082204 / "260822-r4"）----
+          # ---- 1) 版本号提升（v4.6.1：26082205 / "260822-r5"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082204')
+          t2 = t.replace('versionCode 53', 'versionCode 26082205')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260822-r4"')
+          t2 = t.replace('versionName "dev"', 'versionName "260822-r5"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082204 versionName=260822-r4")
+          print("patched app/build.gradle: versionCode=26082205 versionName=260822-r5")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -664,6 +660,7 @@ jobs:
 
           # ---- 2b) 重写 app_item.xml（弹性布局：长名省略号，FCM徽标不被挤掉）----
           ai = root / "app/src/main/res/layout/app_item.xml"
+          ai.parent.mkdir(parents=True, exist_ok=True)
           new_item = '''<?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
@@ -707,7 +704,7 @@ jobs:
                           android:layout_height="wrap_content"
                           android:textSize="11sp"
                           android:padding="3dp"
-                          android:marginStart="6dp"
+                          android:layout_marginStart="6dp"
                           android:maxLines="1"
                           android:background="#B3E5FC"
                           android:textColor="#000000" />
@@ -730,7 +727,6 @@ jobs:
                   android:layout_marginStart="8dp" />
           </LinearLayout>
           '''
-          ai.parent.mkdir(parents=True, exist_ok=True)
           ai.write_text(new_item)
           print("rewrote app_item.xml (flexible layout)")
 
@@ -797,7 +793,6 @@ jobs:
                       try {
                           JSONObject o = new JSONObject(sys);
                           int inst = o.optInt("installed", -1);
-                          // ✓ 阈值：本 ROM 无 triggerGMSLimitAction，9/10 即满配
                           String mark = inst >= 9 ? "✓" : "⚠";
                           sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/10 ").append(mark);
                           if (inst == 9) sb.append("（ROM缺1项·正常）");
@@ -849,7 +844,6 @@ jobs:
                   return s.toString();
               }
 
-              // ---- 配置持久化：加载后重建 Adapter（修复勾选竞态）----
               private void reloadConfigNow() {
                   try {
                       if (xposedService != null) {
