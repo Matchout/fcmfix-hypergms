@@ -1,22 +1,21 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.4.2（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.5（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃系统级保活（10 组 hook，来自 HyperOS_FCM_Live）
-#   3. UI 状态卡（重写布局，无重叠）：hooks 安装数 + 命中计数 + 最近命中
-#   4. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
-#   5. 版本号：YYYYMMDD(YYMMDD+批次) 26082201 / "260822-r1"
-#      （精简为 YYMMDD，合法且压过官方 53，一眼识别修复版）
-#   6. 日志净化：A. triggerGMSLimitAction INFO 静默
+#   3. 新增：CN GMS Unlocker 合入 —— hook SystemConfig 移除
+#      cn.google.services / com.google.android.feature.services_updater
+#      标志，让 GMS 以全球版身份运行（与保活/重连互补）
+#   4. UI 状态卡（重写布局+重排文案）：中文标签 + 系统/省电分组 +
+#      🟢/⚠ 健康状态 + 非零计数 + 最近命中，可读性大幅提升
+#   5. 包名 com.kooritea.fcmfix（保证 XposedService 配置通道正常）
+#   6. 版本号：26082202 / "260822-r2"（YYMMDD-批次，一眼识别修复版）
+#   7. 日志净化：A. triggerGMSLimitAction INFO 静默
 #                 B. PowerkeeperFix 判空
 #                 C. ReconnectManagerFix 诊断按钮 try/catch
 #                 D. updateConfig 前置 ensureDefaultConfigValues
-#   7. 配置持久化修复 E：onCreate 静态服务快速加载 + onResume 重载 +
-#      菜单勾选状态即时刷新（修复"重进后勾选被重置"）
-#   8. v4.4.2 修正：- v4.4 的重复 @Override 编译错（改锚点）
-#                  - v4.4.1 的 versionCode 超上限 "Value is null"（20260822001
-#                    过大 → 26082201）
+#   8. 配置持久化修复 E：onCreate 快速加载 + onResume 重载 + 菜单刷新
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -66,7 +65,7 @@ jobs:
             https://github.com/kooritea/fcmfix.git src
           ls src/app/src/main/java/com/kooritea/fcmfix/
 
-      # ---------- 注入 HyperGmsEntry（澎湃保活 + 状态上报） ----------
+      # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + 状态上报） ----------
       - name: Inject HyperGmsEntry source
         run: |
           set -euo pipefail
@@ -82,6 +81,7 @@ jobs:
           import android.provider.Settings;
           import android.util.Log;
 
+          import java.lang.reflect.Constructor;
           import java.lang.reflect.Field;
           import java.lang.reflect.Method;
           import java.util.Arrays;
@@ -100,6 +100,9 @@ jobs:
               private static final String GMS = "com.google.android.gms";
               private static final String GMS_PERSISTENT = "com.google.android.gms.persistent";
               private static final String C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
+              // CN GMS Unlocker：移除国行 feature 标志，让 GMS 以全球版身份运行
+              private static final String FEATURE_CN_GMS = "cn.google.services";
+              private static final String FEATURE_SERVICES_UPDATER = "com.google.android.feature.services_updater";
               private static final List<String> GMS_ACTIONS = Arrays.asList(
                       "com.google.android.gcm.CONNECTED",
                       "com.google.android.gms.gcm.HEARTBEAT_ALARM",
@@ -138,6 +141,7 @@ jobs:
                   hookCheckAutoStart(cl);
                   hookProcessPolicy(cl);
                   hookAmsBroadcast(cl);
+                  hookSystemConfig(cl);
                   installedCurrent = installedCount;
                   writeStatus(true);
                   log(Log.INFO, TAG, "HyperGMS injected into system_server, hooks=" + installedCount);
@@ -370,7 +374,7 @@ jobs:
                       Field f = cls.getDeclaredField(fieldName);
                       f.setAccessible(true);
                       boolean hooked = false;
-                      for (java.lang.reflect.Constructor<?> ctor : cls.getDeclaredConstructors()) {
+                      for (Constructor<?> ctor : cls.getDeclaredConstructors()) {
                           deoptimize(ctor);
                           hook(ctor).intercept(chain -> {
                               Object result = chain.proceed();
@@ -526,6 +530,61 @@ jobs:
                   }
               }
 
+              // ================= CN GMS Unlocker：SystemConfig 移除国行 flag =================
+              private void hookSystemConfig(ClassLoader cl) {
+                  try {
+                      Class<?> sc = Class.forName("com.android.server.SystemConfig", false, cl);
+                      Method removeFeature = sc.getDeclaredMethod("removeFeature", String.class);
+                      removeFeature.setAccessible(true);
+                      boolean hooked = false;
+                      // 构造完成后移除一次
+                      for (Constructor<?> ctor : sc.getDeclaredConstructors()) {
+                          ctor.setAccessible(true);
+                          deoptimize(ctor);
+                          hook(ctor).intercept(chain -> {
+                              Object result = chain.proceed();
+                              Object self = chain.getThisObject();
+                              if (self != null) {
+                                  removeCnFlags(removeFeature, self);
+                              }
+                              return result;
+                          });
+                          hooked = true;
+                      }
+                      // getAvailableFeatures 返回前再补一次（防标志被后置注入）
+                      for (Method m : sc.getDeclaredMethods()) {
+                          if ("getAvailableFeatures".equals(m.getName())) {
+                              m.setAccessible(true);
+                              deoptimize(m);
+                              hook(m).intercept(chain -> {
+                                  Object self = chain.getThisObject();
+                                  if (self != null) {
+                                      removeCnFlags(removeFeature, self);
+                                  }
+                                  return chain.proceed();
+                              });
+                              hooked = true;
+                          }
+                      }
+                      if (hooked) {
+                          installedCount++;
+                          hit("unlockCngms");
+                      }
+                  } catch (Throwable t) {
+                      logError("SystemConfig", t);
+                  }
+              }
+
+              private void removeCnFlags(Method removeFeature, Object sc) {
+                  try {
+                      removeFeature.invoke(sc, FEATURE_CN_GMS);
+                      removeFeature.invoke(sc, FEATURE_SERVICES_UPDATER);
+                      hit("unlockCngms");
+                  } catch (Throwable t) {
+                      log(Log.ERROR, TAG, "removeFeature failed: " + t);
+                  }
+              }
+
               private static Method findMethodWithIntentParam(Class<?> cls, String name) {
                   Method best = null;
                   for (Method m : cls.getDeclaredMethods()) {
@@ -553,7 +612,7 @@ jobs:
           }
           JAVA_EOF
 
-      # ---------- 版本提升 + 布局重写 + 状态卡 + 上游补丁 + 配置持久化 ----------
+      # ---------- 版本提升 + 布局重写 + 中文状态卡 + 上游补丁 + 配置持久化 ----------
       - name: Patch version, rewrite layout, inject status card, patch upstream
         run: |
           set -euo pipefail
@@ -562,16 +621,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.4.2：26082201 / "260822-r1"，精简且合法；压过官方 53）----
+          # ---- 1) 版本号提升（v4.5：26082202 / "260822-r2"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082201')
+          t2 = t.replace('versionCode 53', 'versionCode 26082202')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260822-r1"')
+          t2 = t.replace('versionName "dev"', 'versionName "260822-r2"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082201 versionName=260822-r1")
+          print("patched app/build.gradle: versionCode=26082202 versionName=260822-r2")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -611,7 +670,7 @@ jobs:
           ly.write_text(new_layout)
           print("rewrote activity_main.xml (vertical header)")
 
-          # ---- 3) MainActivity：注入 HyperGMS 状态卡逻辑（findViewById）----
+          # ---- 3) MainActivity：注入中文状态卡 + 配置持久化 ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
           t = t.replace("package com.kooritea.fcmfix;",
@@ -642,6 +701,25 @@ jobs:
                   }
               };
 
+              // 系统侧命中 key → 中文标签
+              private static final String[][] SYS_ORDER = {
+                      { "c2dmAllowlist", "C2DM临免放行" },
+                      { "checkAutoStart", "自启动放行" },
+                      { "isAllowBroadcast", "广播放行" },
+                      { "blacklistRemove", "冻结名单移除" },
+                      { "deferGreeze", "广播不延迟" },
+                      { "deferDomestic", "国产拦截绕过" },
+                      { "whiteListInject", "进程白名单" },
+                      { "triggerLimit", "GMS限流拦截" },
+                      { "unlockCngms", "国行标志移除" },
+              };
+              // 省电侧命中 key → 中文标签
+              private static final String[][] PK_ORDER = {
+                      { "netdAccept", "保活网链ACCEPT" },
+                      { "gmsObserver", "闹钟/网络/锁保护" },
+                      { "dozeWhiteList", "Doze白名单" },
+              };
+
               private void refreshHyperGmsStatus() {
                   if (hypergmsStatus == null) return;
                   String sys = null;
@@ -653,44 +731,61 @@ jobs:
                   }
                   StringBuilder sb = new StringBuilder();
                   boolean any = false;
+                  // 系统侧
                   if (sys != null && !sys.isEmpty()) {
                       try {
                           JSONObject o = new JSONObject(sys);
-                          sb.append("HyperGMS·system ").append(o.optInt("installed", -1)).append("/9");
-                          appendHits(sb, o.optJSONObject("hits"));
+                          int inst = o.optInt("installed", -1);
+                          String mark = inst >= 10 ? "✓" : "⚠";
+                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/10 ").append(mark);
+                          sb.append(" · 省电 ").append(pkStat(pk)).append("\\n");
+                          sb.append(formatHits(o.optJSONObject("hits"), SYS_ORDER, "系统命中"));
                           long ts = o.optLong("ts", 0);
                           if (ts > 0) {
                               long age = (System.currentTimeMillis() - ts) / 1000;
-                              sb.append(" · 最近命中 ").append(age < 90 ? age + "s前" : (age / 60) + "min前");
+                              sb.append("\\n最近命中：").append(age < 90 ? age + " 秒前" : (age / 60) + " 分钟前");
                           }
                           any = true;
                       } catch (Throwable ignored) {
                       }
                   }
-                  if (pk != null && !pk.isEmpty()) {
-                      try {
-                          JSONObject o = new JSONObject(pk);
-                          if (any) sb.append("\\n");
-                          sb.append("HyperGMS·powerkeeper ").append(o.optInt("installed", -1)).append("/5");
-                          appendHits(sb, o.optJSONObject("hits"));
-                          any = true;
-                      } catch (Throwable ignored) {
-                      }
-                  }
                   if (!any) {
-                      sb.append("HyperGMS: 等待 system_server 上报…\\n（确认 LSPosed 已勾选 system 作用域并重启）");
+                      sb.append("\\uD83D\\uDFE0 HyperGMS: 等待 system_server 上报…\\n（确认 LSPosed 已勾选 system 作用域并重启）");
                   }
                   hypergmsStatus.setText(sb.toString());
               }
 
-              private static void appendHits(StringBuilder sb, JSONObject hits) {
-                  if (hits == null || hits.length() == 0) return;
-                  sb.append("\\n");
-                  java.util.Iterator<String> it = hits.keys();
-                  while (it.hasNext()) {
-                      String k = it.next();
-                      sb.append(k).append("=").append(hits.optInt(k, 0)).append("  ");
+              // 省电侧标题行：X/5 ✓
+              private String pkStat(String pk) {
+                  if (pk == null || pk.isEmpty()) return "-";
+                  try {
+                      JSONObject o = new JSONObject(pk);
+                      int inst = o.optInt("installed", -1);
+                      return (inst == -1 ? "-" : String.valueOf(inst)) + "/5 " + (inst >= 5 ? "✓" : "⚠");
+                  } catch (Throwable t) {
+                      return "-";
                   }
+              }
+
+              // 渲染命中计数：只显示非零
+              private String formatHits(JSONObject hits, String[][] order, String label) {
+                  StringBuilder s = new StringBuilder();
+                  if (hits == null || hits.length() == 0) {
+                      s.append(label).append("：尚无命中\\n");
+                      return s.toString();
+                  }
+                  s.append(label).append("：");
+                  boolean first = true;
+                  for (String[] pair : order) {
+                      int v = hits.optInt(pair[0], 0);
+                      if (v == 0) continue;
+                      if (!first) s.append(" · ");
+                      s.append(pair[1]).append(' ').append(v);
+                      first = false;
+                  }
+                  if (first) s.append("尚无命中");
+                  s.append("\\n");
+                  return s.toString();
               }
 
               // ---- 配置持久化辅助：立即用已连接的 XposedService 加载远程配置 ----
@@ -728,7 +823,7 @@ jobs:
               "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }\n            invalidateOptionsMenu();")
 
           p.write_text(t)
-          print("patched MainActivity.java (status card + config persistence E + @Override fix)")
+          print("patched MainActivity.java (status card 中文版 + config persistence E + @Override fix)")
 
           # ---- 4) PowerkeeperFix 上游空指针补丁（部分 ROM 无 Millet 类）----
           pp = root / "app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java"
