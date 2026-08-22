@@ -8,13 +8,13 @@
 #      最近命中时间
 #   4. 包名：com.kooritea.fcmfix（保证 XposedService 配置通道正常）
 #   5. 版本号提升 53->20260818，抑制 LSPosed 模块仓库更新提示
-#   6. 日志/稳定性补丁（GMS 26.30.61 逆向定案）：
-#      A. triggerGMSLimitAction 部分 ROM 缺失 → INFO 静默
+#   6. 日志净化（GMS 26.30.61 逆向定案）：
+#      A. triggerGMSLimitAction 在部分 ROM 缺失 → INFO 静默
 #      B. PowerkeeperFix 上游空指针（Millet 类缺失）→ 判空跳过
 #      C. ReconnectManagerFix 诊断按钮（GMS Chimera 化后 getWindow
 #         结构性失效）→ try/catch 静默
-#      D. MainActivity.updateConfig 前置 ensureDefaultConfigValues()
-#         （修复 "No value for xxx" JSONException 弹窗）
+#      D. MainActivity.updateConfig 前置 ensureDefaultConfigValues，
+#         修复 "No value for xxx" JSONException（config 缺默认键）
 # 构建：clone kooritea/fcmfix 源码 → 注入 HyperGmsEntry +
 #       patch 脚本 → fcmfix 自带构建栈（AGP 8.13/Gradle 8.13）
 # 产物：fcmfix_hypergms_merged.apk（V1+V2+V3）
@@ -704,7 +704,7 @@ jobs:
                         "private void updateConfig(){\n        ensureDefaultConfigValues();")
 
           p.write_text(t)
-          print("patched MainActivity.java (status card + updateConfig default)")
+          print("patched MainActivity.java (status card + updateConfig default guard)")
 
           # ---- 4) PowerkeeperFix 上游空指针补丁（部分 ROM 无 Millet 类）----
           pp = root / "app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java"
@@ -720,7 +720,7 @@ jobs:
           # ---- 5) ReconnectManagerFix$7 诊断按钮（GMS Chimera 化后 getWindow 失效，静默化）----
           rm = root / "app/src/main/java/com/kooritea/fcmfix/xposed/ReconnectManagerFix.java"
           t = rm.read_text()
-          pat = re.compile(r'(\s*)ViewGroup viewGroup = $\(Window$XposedHelpers\.callMethod$param\.thisObject, "getWindow"$\)\.getDecorView$\)\.findViewById\(android\.R\.id\.content$;')
+          pat = re.compile(r'(\s*)ViewGroup viewGroup = \(\(Window\)XposedHelpers\.callMethod\(param\.thisObject, "getWindow"\)\)\.getDecorView\(\)\.findViewById\(android\.R\.id\.content\);')
           def repl(m):
               ind = m.group(1)
               return '\n'.join([
@@ -771,47 +771,52 @@ jobs:
           key: hypergms-merge-keystore-v1
 
       - name: Prepare keystore
-  run: |
-    set -euo pipefail
-    KEYSTORE_DIR="$HOME/.hypergms"
-    mkdir -p "$KEYSTORE_DIR"
-    if [ ! -f "$KEYSTORE_DIR/merged.jks" ]; then
-      keytool -genkeypair -v -keystore "$KEYSTORE_DIR/merged.jks" \
-        -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-        -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
-        -dname "CN=merged-hypergms,C=CN" >/dev/null 2>&1
-    fi
-# ---------- 对齐 + 签名（V1+V2+V3） ----------
-- name: Align and sign
-  run: |
-    set -euo pipefail
-    BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-    "$BT/zipalign" -f -p 4 \
-      src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
-    "$BT/apksigner" sign \
-      --ks "$HOME/.hypergms/merged.jks" --ks-pass "pass:$KEYSTORE_PASS" \
-      --ks-key-alias "$KEYSTORE_ALIAS" \
-      --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-      --out fcmfix_hypergms_merged.apk merged-aligned.apk
-# ---------- 验证产物 ----------
-- name: Verify merged APK
-  run: |
-    set -euo pipefail
-    BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-    echo "--- package / version ---"
-    "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|application-label:|versionCode|versionName" | head -5
-    echo "--- certs ---"
-    "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
-    echo "--- java_init.list in APK ---"
-    unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
-    echo "--- module.prop in APK ---"
-    unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/module.prop
-    echo "--- scope.list in APK ---"
-    unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/scope.list
-    ls -l fcmfix_hypergms_merged.apk
-- name: Upload artifact
-  uses: actions/upload-artifact@v4
-  with:
-    name: fcmfix-hypergms-merged
-    path: fcmfix_hypergms_merged.apk
-    if-no-files-found: error
+        run: |
+          set -euo pipefail
+          KEYSTORE_DIR="$HOME/.hypergms"
+          mkdir -p "$KEYSTORE_DIR"
+          if [ ! -f "$KEYSTORE_DIR/merged.jks" ]; then
+            keytool -genkeypair -v -keystore "$KEYSTORE_DIR/merged.jks" \
+              -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
+              -dname "CN=merged-hypergms,C=CN" >/dev/null 2>&1
+          fi
+
+      # ---------- 对齐 + 签名（V1+V2+V3） ----------
+      - name: Align and sign
+        run: |
+          set -euo pipefail
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+
+          "$BT/zipalign" -f -p 4 \
+            src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
+
+          "$BT/apksigner" sign \
+            --ks "$HOME/.hypergms/merged.jks" --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEYSTORE_ALIAS" \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out fcmfix_hypergms_merged.apk merged-aligned.apk
+
+      # ---------- 验证产物 ----------
+      - name: Verify merged APK
+        run: |
+          set -euo pipefail
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "--- package / version ---"
+          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|application-label:|versionCode|versionName" | head -5
+          echo "--- certs ---"
+          "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
+          echo "--- java_init.list in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
+          echo "--- module.prop in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/module.prop
+          echo "--- scope.list in APK ---"
+          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/scope.list
+          ls -l fcmfix_hypergms_merged.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fcmfix-hypergms-merged
+          path: fcmfix_hypergms_merged.apk
+          if-no-files-found: error
