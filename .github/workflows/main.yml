@@ -1,5 +1,5 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.7.1（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.7.2（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
@@ -8,9 +8,11 @@
 #   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中）
 #   4. GMS 连接状态行（v4.7）：hook IGcmServiceDiagnostics
 #      (Lchvf.a()，GMS 26.32.34 混淆名，升级需重定位) → 广播 → 状态卡
-#   5. Patch I（v4.7.1 修正）：updateConfig 写回 allowList 前恢复存量，
-#      3f 改用正则容错缩进（原精确锚点不匹配构建失败）
-#   6. 包名 com.kooritea.fcmfix；API 101；版本 26082502/"260825-r2"
+#   5. Patch I（v4.7.1 修正）：updateConfig 写回 allowList 前恢复存量
+#   6. v4.7.2 修正：registerFcmStateReceiver 改用平台常量
+#      Context.RECEIVER_EXPORTED（API33+）替代 ContextCompat.
+#      RECEIVER_EXPORTED（androidx.core<1.9 不存在，编译失败）
+#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082503/"260825-r3"
 # 残余修复：A/B/C/D/E/F/G/H 全保留
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
@@ -715,16 +717,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.7.1：26082502 / "260825-r2"）----
+          # ---- 1) 版本号提升（v4.7.2：26082503 / "260825-r3"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082502')
+          t2 = t.replace('versionCode 53', 'versionCode 26082503')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r2"')
+          t2 = t.replace('versionName "dev"', 'versionName "260825-r3"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082502 versionName=260825-r2")
+          print("patched app/build.gradle: versionCode=26082503 versionName=260825-r3")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -865,6 +867,18 @@ jobs:
                   }
               };
 
+              private void registerFcmStateReceiver() {
+                  try {
+                      IntentFilter filter = new IntentFilter("com.kooritea.fcmfix.hypergms.fcmstate");
+                      if (android.os.Build.VERSION.SDK_INT >= 33) {
+                          registerReceiver(fcmStateReceiver, filter, android.content.Context.RECEIVER_EXPORTED);
+                      } else {
+                          registerReceiver(fcmStateReceiver, filter);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
               private void initHyperGmsStatusView() {
                   try {
                       hypergmsStatus = findViewById(R.id.hypergms_status);
@@ -882,15 +896,6 @@ jobs:
                       hypergmsHandler.postDelayed(this, 2000);
                   }
               };
-
-              private void registerFcmStateReceiver() {
-                  try {
-                      ContextCompat.registerReceiver(this, fcmStateReceiver,
-                              new IntentFilter("com.kooritea.fcmfix.hypergms.fcmstate"),
-                              ContextCompat.RECEIVER_EXPORTED);
-                  } catch (Throwable ignored) {
-                  }
-              }
 
               private static final String[][] SYS_ORDER = {
                       { "c2dmAllowlist", "C2DM临免放行" },
