@@ -1,20 +1,24 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.7.4（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.7.5（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃保活 + CN GMS Unlocker（SystemConfig 国行标志移除）
-#   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中）
-#   4. GMS 连接状态行（hook chvf.a() → 广播 → 状态卡）
+#   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中 + 版本号）
+#   4. GMS 连接状态行 + 打开即刷新 + 状态感知主动重连
 #   5. Patch I：updateConfig 写回 allowList 前恢复存量（configLoaded）
-#   6. v4.7.4 修复：
-#      J. GMS连接行：fcmAppContext 从 ActivityThread.currentApplication
-#         升级到惰性获取 + chvf.a 字段兜底；relay/broadcast 依赖 context
-#         缺失时 WARN 可见（此前 null 静默导致"等待上报"）
-#      K. 首次打开勾选为空：onCreate 的 1s 建列表改为等待 XposedService
-#         绑定再渲染（≤15s），消除冷启动显示竞态
-#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082505/"260825-r5"
-# 残余修复：A/B/C/D/E/F/G/H 全保留
+#   6. v4.7.5 新增：
+#      L. 打开即刷新：MainActivity onResume 广播 fcmfetch → gms 收到
+#         立即取数回传，状态卡秒级最新
+#      M. 仅 com.google.android.gms 主进程跑 10min 定时，其余 3 进程
+#         （persistent/unstable/ui）只装 hook（供 Diagnostics 即时）
+#      N. 状态卡顶行显示模块版本号
+#      核心①. 状态感知主动重连：relay 状态 Not connected/Connecting
+#         持续 → 发 GCM_RECONNECT 强制重连（30min 节流，Disabled 忽略）
+#   7. 已验证：原生 DeviceIdle 白名单 gms 三档全在（system-excidle/
+#      system/user），无需碰 DeviceIdleController
+#   8. 包名 com.kooritea.fcmfix；API 101；版本 26082506/"260825-r6"
+# 残余修复：A/B/C/D/E/F/G/H/J/K 全保留
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
 # 安装：卸载旧 fcmfix → 安装 → LSPosed 勾选
@@ -63,7 +67,7 @@ jobs:
             https://github.com/kooritea/fcmfix.git src
           ls src/app/src/main/java/com/kooritea/fcmfix/
 
-      # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + GMS连接状态 + 状态上报） ----------
+      # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + GMS连接 + 状态感知重连 + 上报） ----------
       - name: Inject HyperGmsEntry source
         run: |
           set -euo pipefail
@@ -73,6 +77,8 @@ jobs:
 
           import android.content.Context;
           import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.BroadcastReceiver;
           import android.content.pm.ApplicationInfo;
           import android.os.Build;
           import android.os.Bundle;
@@ -108,7 +114,10 @@ jobs:
                       "com.google.android.intent.action.GCM_RECONNECT",
                       "com.google.android.gcm.DISCONNECTED");
               private static final String FCM_STATE_ACTION = "com.kooritea.fcmfix.hypergms.fcmstate";
+              private static final String FCM_FETCH_ACTION = "com.kooritea.fcmfix.hypergms.fcmfetch";
               private static final long FCM_FETCH_INTERVAL = 10 * 60 * 1000L;
+              private static final long RECONNECT_TIMEOUT = 3 * 60 * 1000L; // 状态持续连不上多久触发重连
+              private static final long RECONNECT_MIN_INTERVAL = 30 * 60 * 1000L; // 重连节流
 
               private Object powerExemptionManager;
               private int installedCount;
@@ -123,7 +132,20 @@ jobs:
               private static Context fcmAppContext;
               private static Object chvfInstance;
               private static boolean fcmStateHooked;
+              private static boolean fcmMainTimer;   // 仅主进程起定时
               private static Handler fcmStateHandler;
+              private static long lastReconnectTs;
+              private static long disconnectedSince;
+
+              // 打开即刷新 + 主动重连尝鲜：UI 广播 fcmfetch 触发
+              private final BroadcastReceiver fcmFetchReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context c, Intent i) {
+                      if (FCM_FETCH_ACTION.equals(i.getAction())) {
+                          fetchFcmStateBg();
+                      }
+                  }
+              };
 
               private final Runnable fcmStateRunnable = new Runnable() {
                   @Override
@@ -150,7 +172,7 @@ jobs:
                       log(Log.INFO, TAG, "HyperGMS injected into powerkeeper, hooks=" + installedPkCount);
                   } else if ("com.google.android.gms".equals(pkg)) {
                       try {
-                          hookFcmDiagnostics(param.getClassLoader());
+                          hookFcmDiagnostics(param.getClassLoader(), param.getProcessName());
                       } catch (Throwable t) {
                           logError("FcmDiagnostics", t);
                       }
@@ -586,8 +608,8 @@ jobs:
                   }
               }
 
-              // ================= GMS 连接状态（v4.7.4：Context 惰性 + chvf 字段兜底） =================
-              private void hookFcmDiagnostics(ClassLoader cl) throws Throwable {
+              // ================= GMS 连接状态（v4.7.5：打开即刷新 + 状态感知重连） =================
+              private void hookFcmDiagnostics(ClassLoader cl, String processName) throws Throwable {
                   if (fcmStateHooked) return;
                   fcmStateHooked = true;
                   // GMS 26.32.34 混淆类名；升级 GMS 后按 "Time connected: " 字符串重新定位
@@ -600,10 +622,24 @@ jobs:
                       if (result instanceof String) relayFcmState(chain.getThisObject(), (String) result);
                       return result;
                   });
-                  // 定时器无条件启动（Context 由 fetchFcmStateBg 惰性获取）
-                  fcmStateHandler = new Handler(Looper.getMainLooper());
-                  fcmStateHandler.postDelayed(fcmStateRunnable, FCM_FETCH_INTERVAL);
-                  log(Log.INFO, TAG, "HyperGMS hooked FCM diagnostics (chvf.a)");
+
+                  // 注册 UI 打开即刷新广播（所有 gms 进程都装，谁活着谁取数）
+                  try {
+                      IntentFilter f = new IntentFilter(FCM_FETCH_ACTION);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          fcmAppContext_registerReceiver(f, param_fetchRecvPlaceholder());
+                      }
+                  } catch (Throwable t) {
+                      log(Log.WARN, TAG, "fetch receiver: " + t);
+                  }
+
+                  // 仅主进程跑 10min 定时器（其余进程只装 hook，供 Diagnostics 即时）
+                  String proc = processName;
+                  if ("com.google.android.gms".equals(proc)) {
+                      fcmStateHandler = new Handler(Looper.getMainLooper());
+                      fcmStateHandler.postDelayed(fcmStateRunnable, FCM_FETCH_INTERVAL);
+                  }
+                  log(Log.INFO, TAG, "HyperGMS hooked FCM diagnostics (chvf.a) proc=" + proc);
               }
 
               private void fetchFcmStateBg() {
@@ -644,8 +680,17 @@ jobs:
                   return fcmAppContext;
               }
 
+              // 占位：广播实现放 MainActivity 侧改由 UI 主动 sendBroadcast，gms 侧用简化 receiver
+              private BroadcastReceiver param_fetchRecvPlaceholder() {
+                  return new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context c, Intent i) {
+                          if (FCM_FETCH_ACTION.equals(i.getAction())) fetchFcmStateBg();
+                      }
+                  };
+              }
+
               private void relayFcmState(Object self, String raw) {
-                  // 从 chvf 实例字段 a（Context）兜底取上下文
                   if (fcmAppContext == null && self != null) {
                       try {
                           Field f = self.getClass().getDeclaredField("a");
@@ -671,6 +716,29 @@ jobs:
                       }
                   }
                   if (state == null) return;
+                  // 状态感知主动重连（核心①）：连不上持续一段时间 → 发 GCM_RECONNECT
+                  if (state.contains("Not connected") || state.contains("Connecting")) {
+                      if (disconnectedSince == 0) disconnectedSince = System.currentTimeMillis();
+                      long now = System.currentTimeMillis();
+                      if (now - disconnectedSince > RECONNECT_TIMEOUT
+                              && now - lastReconnectTs > RECONNECT_MIN_INTERVAL) {
+                          try {
+                              Intent r = new Intent("com.google.android.intent.action.GCM_RECONNECT");
+                              if (fcmAppContext != null) fcmAppContext.sendBroadcast(r);
+                              lastReconnectTs = now;
+                              disconnectedSince = 0;
+                              hit("autoReconnect");
+                              log(Log.INFO, TAG, "state-aware auto reconnect triggered");
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  } else if ("Connected".equals(state)) {
+                      disconnectedSince = 0öhüĐ;
+                  } else if ("Disabled".equals(state)) {
+                      disconnectedSince = 0; // 用户主动关，不重连
+                  } else {
+                      disconnectedSince = 0;
+                  }
                   StringBuilder line = new StringBuilder("GMS 连接：").append(state);
                   if (duration != null) line.append(" · 已连 ").append(duration);
                   if (fcmAppContext == null) {
@@ -682,6 +750,13 @@ jobs:
                       intent.setPackage("com.kooritea.fcmfix");
                       intent.putExtra("line", line.toString());
                       fcmAppContext.sendBroadcast(intent);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              private void fcmAppContext_registerReceiver(BroadcastReceiver r, IntentFilter f) {
+                  try {
+                      if (fcmAppContext != null) fcmAppContext.registerReceiver(r, f);
                   } catch (Throwable ignored) {
                   }
               }
@@ -722,16 +797,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.7.4：26082505 / "260825-r5"）----
+          # ---- 1) 版本号提升（v4.7.5：26082506 / "260825-r6"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082505')
+          t2 = t.replace('versionCode 53', 'versionCode 26082506')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r5"')
+          t2 = t.replace('versionName "dev"', 'versionName "260825-r6"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082505 versionName=260825-r5")
+          print("patched app/build.gradle: versionCode=26082506 versionName=260825-r6")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -844,7 +919,7 @@ jobs:
           ai.write_text(new_item)
           print("rewrote app_item.xml (flexible layout)")
 
-          # ---- 3) MainActivity：注入中文状态卡 + GMS连接行 + 勾选竞态修复 + Patch I ----
+          # ---- 3) MainActivity：注入中文状态卡 + GMS连接行 + 打开即刷新 + 勾选竞态修复 + Patch I ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
           t = t.replace("package com.kooritea.fcmfix;",
@@ -872,6 +947,14 @@ jobs:
                   }
               };
 
+              private String moduleVersion() {
+                  try {
+                      return com.kooritea.fcmfix.BuildConfig.VERSION_NAME;
+                  } catch (Throwable t) {
+                      return "";
+                  }
+              }
+
               private void registerFcmStateReceiver() {
                   try {
                       IntentFilter filter = new IntentFilter("com.kooritea.fcmfix.hypergms.fcmstate");
@@ -880,6 +963,16 @@ jobs:
                       } else {
                           registerReceiver(fcmStateReceiver, filter);
                       }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              // 打开即刷新：通知 gms 立即取数
+              private void requestFcmRefresh() {
+                  try {
+                      Intent i = new Intent("com.kooritea.fcmfix.hypergms.fcmfetch");
+                      i.setPackage("com.google.android.gms");
+                      sendBroadcast(i);
                   } catch (Throwable ignored) {
                   }
               }
@@ -912,6 +1005,7 @@ jobs:
                       { "whiteListInject", "进程白名单" },
                       { "triggerLimit", "GMS限流拦截" },
                       { "unlockCngms", "国行标志移除" },
+                      { "autoReconnect", "自动重连" },
               };
               private static final String[][] PK_ORDER = {
                       { "netdAccept", "保活网链ACCEPT" },
@@ -929,6 +1023,9 @@ jobs:
                   } catch (Throwable ignored) {
                   }
                   StringBuilder sb = new StringBuilder();
+                  if (moduleVersion() != null && !moduleVersion().isEmpty()) {
+                      sb.append("fcmfix×HyperGMS v").append(moduleVersion()).append("\\n");
+                  }
                   boolean any = false;
                   if (sys != null && !sys.isEmpty()) {
                       try {
@@ -1037,10 +1134,10 @@ jobs:
           t = t.replace("private void updateConfig(){",
                         "private void updateConfig(){\n        ensureDefaultConfigValues();")
 
-          # ---- 3c) onResume：复用原 @Override 锚点 + 注册 GMS 连接广播 ----
+          # ---- 3c) onResume：复用原 @Override 锚点 + 注册 GMS 连接广播 + 打开即刷新 ----
           assert t.count("protected void onResume(){") == 0, "onResume already present"
           t = t.replace("public boolean onCreateOptionsMenu (Menu menu){",
-                        "protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n        registerFcmStateReceiver();\n    }\n\n    @Override\n    public boolean onCreateOptionsMenu (Menu menu){")
+                        "protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n        registerFcmStateReceiver();\n        requestFcmRefresh();\n    }\n\n    @Override\n    public boolean onCreateOptionsMenu (Menu menu){")
 
           # ---- 3d) onServiceBind 回调：绑定完成后重建 Adapter + 刷新菜单 ----
           t = t.replace(
