@@ -1,16 +1,19 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.7.3（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.7.4（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃保活 + CN GMS Unlocker（SystemConfig 国行标志移除）
 #   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中）
-#   4. GMS 连接状态行（hook IGcmServiceDiagnostics Lchvf.a() →
-#      广播 → 状态卡；10min 低频兜底 + Diagnostics 打开实时）
+#   4. GMS 连接状态行（hook chvf.a() → 广播 → 状态卡）
 #   5. Patch I：updateConfig 写回 allowList 前恢复存量（configLoaded）
-#   6. v4.7.3 修正：hookFcmDiagnostics 声明 throws Throwable
-#      （Class.forName/getDeclaredMethod 受检异常，onPackageReady 已兜底）
-#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082504/"260825-r4"
+#   6. v4.7.4 修复：
+#      J. GMS连接行：fcmAppContext 从 ActivityThread.currentApplication
+#         升级到惰性获取 + chvf.a 字段兜底；relay/broadcast 依赖 context
+#         缺失时 WARN 可见（此前 null 静默导致"等待上报"）
+#      K. 首次打开勾选为空：onCreate 的 1s 建列表改为等待 XposedService
+#         绑定再渲染（≤15s），消除冷启动显示竞态
+#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082505/"260825-r5"
 # 残余修复：A/B/C/D/E/F/G/H 全保留
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
@@ -97,7 +100,6 @@ jobs:
               private static final String GMS = "com.google.android.gms";
               private static final String GMS_PERSISTENT = "com.google.android.gms.persistent";
               private static final String C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
-              // CN GMS Unlocker：移除国行 feature 标志，让 GMS 以全球版身份运行
               private static final String FEATURE_CN_GMS = "cn.google.services";
               private static final String FEATURE_SERVICES_UPDATER = "com.google.android.feature.services_updater";
               private static final List<String> GMS_ACTIONS = Arrays.asList(
@@ -105,16 +107,36 @@ jobs:
                       "com.google.android.gms.gcm.HEARTBEAT_ALARM",
                       "com.google.android.intent.action.GCM_RECONNECT",
                       "com.google.android.gcm.DISCONNECTED");
+              private static final String FCM_STATE_ACTION = "com.kooritea.fcmfix.hypergms.fcmstate";
+              private static final long FCM_FETCH_INTERVAL = 10 * 60 * 1000L;
 
-              private Object powerExemptionManager; // hidden API，反射调用
-              private int installedCount;      // system_server 侧安装数
-              private int installedPkCount;    // powerkeeper 侧安装数
-              private int installedCurrent;    // 当前进程安装数
+              private Object powerExemptionManager;
+              private int installedCount;
+              private int installedPkCount;
+              private int installedCurrent;
               private String statusKey = "hypergms_status_sys";
               private final Map<String, Integer> hits = new LinkedHashMap<>();
               private long lastHitTs;
               private long lastWriteTs;
               private Context sysContext;
+
+              private static Context fcmAppContext;
+              private static Object chvfInstance;
+              private static boolean fcmStateHooked;
+              private static Handler fcmStateHandler;
+
+              private final Runnable fcmStateRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      try {
+                          fetchFcmStateBg();
+                      } catch (Throwable ignored) {
+                      }
+                      if (fcmStateHandler != null) {
+                          fcmStateHandler.postDelayed(this, FCM_FETCH_INTERVAL);
+                      }
+                  }
+              };
 
               @Override
               public void onPackageReady(PackageReadyParam param) {
@@ -152,7 +174,6 @@ jobs:
                   log(Log.INFO, TAG, "HyperGMS injected into system_server, hooks=" + installedCount);
               }
 
-              // ================= 状态上报（Settings.Global 供模块 UI 轮询） =================
               private void hit(String key) {
                   synchronized (hits) {
                       hits.put(key, hits.getOrDefault(key, 0) + 1);
@@ -183,7 +204,6 @@ jobs:
                       sb.append("}}");
                       Settings.Global.putString(ctx.getContentResolver(), statusKey, sb.toString());
                   } catch (Throwable t) {
-                      // 无写权限（powerkeeper 或非 system_server）时静默
                   }
               }
 
@@ -222,7 +242,6 @@ jobs:
                   } catch (Throwable t) {
                       logError("NetdExecutor.initGmsChain", t);
                   }
-
                   try {
                       Class<?> obs = Class.forName("com.miui.powerkeeper.utils.GmsObserver", false, cl);
                       String[] names = {"updateGmsAlarm", "updateGmsNetWork", "updateGoogleReletivesWakelock"};
@@ -244,7 +263,6 @@ jobs:
                   } catch (Throwable t) {
                       logError("GmsObserver", t);
                   }
-
                   try {
                       Class<?> helper = Class.forName("com.miui.powerkeeper.provider.GlobalFeatureConfigureHelper", false, cl);
                       Method m = helper.getDeclaredMethod("getDozeWhiteListApps", Bundle.class);
@@ -266,7 +284,6 @@ jobs:
                   }
               }
 
-              // ================= GreezeManagerService =================
               private void hookGreeze(ClassLoader cl) {
                   try {
                       Class<?> cls = Class.forName("com.miui.server.greeze.GreezeManagerService", false, cl);
@@ -290,12 +307,10 @@ jobs:
                               }
                               Object arg3 = chain.getArg(3);
                               if (callee == null && arg3 instanceof String) callee = (String) arg3;
-
                               Object arg1 = chain.getArg(1);
                               Object arg4 = chain.getArg(4);
                               String pkg1 = arg1 instanceof String ? (String) arg1 : null;
                               String action = arg4 instanceof String ? (String) arg4 : null;
-
                               boolean pass1 = GMS.equals(pkg1) && C2DM_RECEIVE.equals(action);
                               boolean pass2 = (GMS.equals(callee) || GMS_PERSISTENT.equals(callee))
                                       && action != null && GMS_ACTIONS.contains(action);
@@ -309,7 +324,6 @@ jobs:
                       } catch (Throwable t) {
                           logError("GreezeManagerService#isAllowBroadcast", t);
                       }
-
                       try {
                           Method m = cls.getDeclaredMethod("deferBroadcastForMiui", String.class);
                           deoptimize(m);
@@ -325,7 +339,6 @@ jobs:
                       } catch (Throwable t) {
                           logError("GreezeManagerService#deferBroadcastForMiui", t);
                       }
-
                       try {
                           Method m = cls.getDeclaredMethod("triggerGMSLimitAction", boolean.class);
                           deoptimize(m);
@@ -346,7 +359,6 @@ jobs:
                   }
               }
 
-              // ================= DomesticPolicyManager =================
               private void hookDomesticPolicy(ClassLoader cl) {
                   try {
                       Method m = Class.forName("com.miui.server.greeze.DomesticPolicyManager", false, cl)
@@ -362,7 +374,6 @@ jobs:
                   }
               }
 
-              // ================= Greeze 黑名单字段清理 =================
               private void hookListAppsBlacklist(ClassLoader cl) {
                   hookBlacklistField(cl, "com.miui.server.greeze.power.ListAppsManager",
                           "mSystemBlackList", "ListAppsManager.mSystemBlackList");
@@ -401,7 +412,6 @@ jobs:
                   }
               }
 
-              // ================= checkApplicationAutoStart =================
               private void hookCheckAutoStart(ClassLoader cl) {
                   try {
                       Class<?> bq = Class.forName("com.android.server.am.BroadcastQueue", false, cl);
@@ -439,7 +449,6 @@ jobs:
                   }
               }
 
-              // ================= ProcessPolicy.getWhiteList =================
               private void hookProcessPolicy(ClassLoader cl) {
                   try {
                       Method m = Class.forName("com.android.server.am.ProcessPolicy", false, cl)
@@ -469,7 +478,6 @@ jobs:
                   }
               }
 
-              // ================= AMS broadcastIntent：C2DM 临免 + 前台标志 =================
               private void hookAmsBroadcast(ClassLoader cl) {
                   try {
                       Class<?> ams = Class.forName("com.android.server.am.ActivityManagerService", false, cl);
@@ -479,7 +487,6 @@ jobs:
                       if (m == null) return;
                       int intentIdx = indexOfIntentParam(m);
                       if (intentIdx < 0) return;
-
                       Class<?> iapp = Class.forName("android.app.IApplicationThread", false, cl);
                       Method mGetRecord = Build.VERSION.SDK_INT >= 31
                               ? ams.getDeclaredMethod("getRecordForAppLOSP", iapp)
@@ -489,7 +496,6 @@ jobs:
                       fInfo.setAccessible(true);
                       Field fCtx = ams.getDeclaredField("mContext");
                       fCtx.setAccessible(true);
-
                       deoptimize(m);
                       hook(m).intercept(chain -> {
                           Object intentObj = chain.getArg(intentIdx);
@@ -535,7 +541,6 @@ jobs:
                   }
               }
 
-              // ================= CN GMS Unlocker：SystemConfig 移除国行 flag =================
               private void hookSystemConfig(ClassLoader cl) {
                   try {
                       Class<?> sc = Class.forName("com.android.server.SystemConfig", false, cl);
@@ -581,27 +586,7 @@ jobs:
                   }
               }
 
-              // ================= GMS 连接状态（v4.7：状态卡显示连接状态+已连时长） =================
-              private static final String FCM_STATE_ACTION = "com.kooritea.fcmfix.hypergms.fcmstate";
-              private static final long FCM_FETCH_INTERVAL = 10 * 60 * 1000L;
-              private static Context fcmAppContext;
-              private static Object chvfInstance;
-              private static boolean fcmStateHooked;
-              private static Handler fcmStateHandler;
-
-              private final Runnable fcmStateRunnable = new Runnable() {
-                  @Override
-                  public void run() {
-                      try {
-                          fetchFcmStateBg();
-                      } catch (Throwable ignored) {
-                      }
-                      if (fcmStateHandler != null) {
-                          fcmStateHandler.postDelayed(this, FCM_FETCH_INTERVAL);
-                      }
-                  }
-              };
-
+              // ================= GMS 连接状态（v4.7.4：Context 惰性 + chvf 字段兜底） =================
               private void hookFcmDiagnostics(ClassLoader cl) throws Throwable {
                   if (fcmStateHooked) return;
                   fcmStateHooked = true;
@@ -612,9 +597,40 @@ jobs:
                   deoptimize(a);
                   hook(a).intercept(chain -> {
                       Object result = chain.proceed();
-                      if (result instanceof String) relayFcmState((String) result);
+                      if (result instanceof String) relayFcmState(chain.getThisObject(), (String) result);
                       return result;
                   });
+                  // 定时器无条件启动（Context 由 fetchFcmStateBg 惰性获取）
+                  fcmStateHandler = new Handler(Looper.getMainLooper());
+                  fcmStateHandler.postDelayed(fcmStateRunnable, FCM_FETCH_INTERVAL);
+                  log(Log.INFO, TAG, "HyperGMS hooked FCM diagnostics (chvf.a)");
+              }
+
+              private void fetchFcmStateBg() {
+                  Context ctx = getFcmContext();
+                  if (ctx == null) {
+                      log(Log.WARN, TAG, "fcm context unavailable, skip fetch");
+                      return;
+                  }
+                  final Context fctx = ctx;
+                  new Thread(() -> {
+                      try {
+                          Class<?> diag = Class.forName("chvf", false, fctx.getClassLoader());
+                          Object inst = chvfInstance;
+                          if (inst == null) {
+                              inst = diag.getConstructor(Context.class).newInstance(fctx);
+                              chvfInstance = inst;
+                          }
+                          Object res = diag.getMethod("a").invoke(inst);
+                          if (res instanceof String) relayFcmState(null, (String) res);
+                      } catch (Throwable t) {
+                          log(Log.WARN, TAG, "fcm diagnostics fetch failed: " + t);
+                      }
+                  }).start();
+              }
+
+              private Context getFcmContext() {
+                  if (fcmAppContext != null) return fcmAppContext;
                   try {
                       Class<?> at = Class.forName("android.app.ActivityThread");
                       Object thread = at.getMethod("currentActivityThread").invoke(null);
@@ -623,34 +639,23 @@ jobs:
                           if (ctx instanceof Context) fcmAppContext = (Context) ctx;
                       }
                   } catch (Throwable t) {
-                      log(Log.WARN, TAG, "fcm appContext: " + t);
+                      log(Log.WARN, TAG, "getFcmContext failed: " + t);
                   }
-                  if (fcmAppContext != null) {
-                      fcmStateHandler = new Handler(Looper.getMainLooper());
-                      fcmStateHandler.postDelayed(fcmStateRunnable, FCM_FETCH_INTERVAL);
-                  }
-                  log(Log.INFO, TAG, "HyperGMS hooked FCM diagnostics (chvf.a)");
+                  return fcmAppContext;
               }
 
-              private void fetchFcmStateBg() {
-                  if (fcmAppContext == null) return;
-                  new Thread(() -> {
+              private void relayFcmState(Object self, String raw) {
+                  // 从 chvf 实例字段 a（Context）兜底取上下文
+                  if (fcmAppContext == null && self != null) {
                       try {
-                          Class<?> diag = Class.forName("chvf", false, fcmAppContext.getClassLoader());
-                          Object inst = chvfInstance;
-                          if (inst == null) {
-                              inst = diag.getConstructor(Context.class).newInstance(fcmAppContext);
-                              chvfInstance = inst;
-                          }
-                          Object res = diag.getMethod("a").invoke(inst);
-                          if (res instanceof String) relayFcmState((String) res);
-                      } catch (Throwable t) {
-                          log(Log.WARN, TAG, "fcm diagnostics fetch failed: " + t);
+                          Field f = self.getClass().getDeclaredField("a");
+                          f.setAccessible(true);
+                          Object v = f.get(self);
+                          if (v instanceof Context) fcmAppContext = (Context) v;
+                      } catch (Throwable ignored) {
                       }
-                  }).start();
-              }
-
-              private void relayFcmState(String raw) {
+                  }
+                  if (fcmAppContext == null) getFcmContext();
                   String state = null;
                   String duration = null;
                   if (raw != null) {
@@ -668,13 +673,15 @@ jobs:
                   if (state == null) return;
                   StringBuilder line = new StringBuilder("GMS 连接：").append(state);
                   if (duration != null) line.append(" · 已连 ").append(duration);
+                  if (fcmAppContext == null) {
+                      log(Log.WARN, TAG, "fcm broadcast skipped: no context");
+                      return;
+                  }
                   try {
-                      if (fcmAppContext != null) {
-                          Intent intent = new Intent(FCM_STATE_ACTION);
-                          intent.setPackage("com.kooritea.fcmfix");
-                          intent.putExtra("line", line.toString());
-                          fcmAppContext.sendBroadcast(intent);
-                      }
+                      Intent intent = new Intent(FCM_STATE_ACTION);
+                      intent.setPackage("com.kooritea.fcmfix");
+                      intent.putExtra("line", line.toString());
+                      fcmAppContext.sendBroadcast(intent);
                   } catch (Throwable ignored) {
                   }
               }
@@ -715,16 +722,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.7.3：26082504 / "260825-r4"）----
+          # ---- 1) 版本号提升（v4.7.4：26082505 / "260825-r5"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082504')
+          t2 = t.replace('versionCode 53', 'versionCode 26082505')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r4"')
+          t2 = t.replace('versionName "dev"', 'versionName "260825-r5"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082504 versionName=260825-r4")
+          print("patched app/build.gradle: versionCode=26082505 versionName=260825-r5")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -1048,7 +1055,7 @@ jobs:
           # ---- 3f) Patch I：updateConfig 写回 allowList 前恢复存量（正则容错缩进）----
           pat4 = re.compile(r'(throw new IllegalStateException\("XposedService 未连接，无法写入远程配置"\);\s*\n(\s*)\})')
           def repl4(m):
-              ind = m.group(2)  # "}" 前缩进（= if 块闭合大括号缩进）
+              ind = m.group(2)
               return m.group(1) + '\n' + \
                   ind + 'if (this.allowList.isEmpty() && !this.configLoaded) {\n' + \
                   ind + '    java.util.Set<String> remote = pref.getStringSet("allowList", null);\n' + \
@@ -1058,8 +1065,25 @@ jobs:
           t, n = pat4.subn(repl4, t, count=1)
           assert n == 1, "updateConfig allowList restore anchor not found"
 
+          # ---- 3g) onCreate 的 1s 建列表改为等待 XposedService（修复首次打开勾选空）----
+          pat5 = re.compile(r'new Handler\(\)\.postDelayed\(\(\) -> \{\s*\n\s*appListAdapter = new AppListAdapter\(\);\s*\n\s*recyclerView\.setAdapter\(appListAdapter\);\s*\n\s*findViewById\(R\.id\.progress_bar\)\.setVisibility\(View\.GONE\);\s*\n\s*recyclerView\.setVisibility\(View\.VISIBLE\);\s*\n\s*\}, 1000\);')
+          def repl5(m):
+              return (
+                  "new Handler().postDelayed(new Runnable() {\n"
+                  "            int tries = 0;\n"
+                  "            @Override public void run() {\n"
+                  "                if (xposedService != null || ++tries > 30) {\n"
+                  "                    reloadConfigNow();\n"
+                  "                } else {\n"
+                  "                    new Handler().postDelayed(this, 500);\n"
+                  "                }\n"
+                  "            }\n"
+                  "        }, 100);")
+          t, n = pat5.subn(repl5, t, count=1)
+          assert n == 1, "onCreate 1s adapter anchor not found"
+
           p.write_text(t)
-          print("patched MainActivity.java (status card 中文 + GMS连接行 + Patch I + adapter rebuild)")
+          print("patched MainActivity.java")
 
           # ---- 4) PowerkeeperFix 上游空指针补丁（部分 ROM 无 Millet 类）----
           pp = root / "app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java"
