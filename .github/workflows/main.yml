@@ -1,18 +1,16 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.7.2（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.7.3（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
-#   2. HyperGMS 澎湃保活（Greeze/AMS/ProcessPolicy/黑名单）+ CN GMS
-#      Unlocker（SystemConfig 国行标志移除）
+#   2. HyperGMS 澎湃保活 + CN GMS Unlocker（SystemConfig 国行标志移除）
 #   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中）
-#   4. GMS 连接状态行（v4.7）：hook IGcmServiceDiagnostics
-#      (Lchvf.a()，GMS 26.32.34 混淆名，升级需重定位) → 广播 → 状态卡
-#   5. Patch I（v4.7.1 修正）：updateConfig 写回 allowList 前恢复存量
-#   6. v4.7.2 修正：registerFcmStateReceiver 改用平台常量
-#      Context.RECEIVER_EXPORTED（API33+）替代 ContextCompat.
-#      RECEIVER_EXPORTED（androidx.core<1.9 不存在，编译失败）
-#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082503/"260825-r3"
+#   4. GMS 连接状态行（hook IGcmServiceDiagnostics Lchvf.a() →
+#      广播 → 状态卡；10min 低频兜底 + Diagnostics 打开实时）
+#   5. Patch I：updateConfig 写回 allowList 前恢复存量（configLoaded）
+#   6. v4.7.3 修正：hookFcmDiagnostics 声明 throws Throwable
+#      （Class.forName/getDeclaredMethod 受检异常，onPackageReady 已兜底）
+#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082504/"260825-r4"
 # 残余修复：A/B/C/D/E/F/G/H 全保留
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
@@ -604,7 +602,7 @@ jobs:
                   }
               };
 
-              private void hookFcmDiagnostics(ClassLoader cl) {
+              private void hookFcmDiagnostics(ClassLoader cl) throws Throwable {
                   if (fcmStateHooked) return;
                   fcmStateHooked = true;
                   // GMS 26.32.34 混淆类名；升级 GMS 后按 "Time connected: " 字符串重新定位
@@ -717,16 +715,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.7.2：26082503 / "260825-r3"）----
+          # ---- 1) 版本号提升（v4.7.3：26082504 / "260825-r4"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082503')
+          t2 = t.replace('versionCode 53', 'versionCode 26082504')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r3"')
+          t2 = t.replace('versionName "dev"', 'versionName "260825-r4"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082503 versionName=260825-r3")
+          print("patched app/build.gradle: versionCode=26082504 versionName=260825-r4")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
