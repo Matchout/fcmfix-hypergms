@@ -733,7 +733,7 @@ jobs:
                           }
                       }
                   } else if ("Connected".equals(state)) {
-                      disconnectedSince = 0öhüĐ;
+                      disconnectedSince = 0;
                   } else if ("Disabled".equals(state)) {
                       disconnectedSince = 0; // 用户主动关，不重连
                   } else {
