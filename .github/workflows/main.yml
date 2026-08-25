@@ -1,5 +1,5 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.7（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.7.1（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
@@ -7,13 +7,11 @@
 #      Unlocker（SystemConfig 国行标志移除）
 #   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中）
 #   4. GMS 连接状态行（v4.7）：hook IGcmServiceDiagnostics
-#      (Lchvf.a()，GMS 26.32.34 混淆名，升级需重定位) 解析"连接状态+
-#      已连接时长"→ 广播 → 状态卡显示；触发 = 打开 Diagnostics 实时
-#      + 10min 低频兜底（Handler 不持锁不强制唤醒，搭 GMS 心跳便车）
-#   5. Patch I：updateConfig 写回 allowList 前置 configLoaded 防误清
-#      （配置未加载时空集不覆盖存量勾选）
-#   6. 包名 com.kooritea.fcmfix；API 101；版本 26082501/"260825-r1"
-# 残余修复：A/B/C/D/E/F/G/H 全保留（日志净化/持久化/竞态/布局/阈值）
+#      (Lchvf.a()，GMS 26.32.34 混淆名，升级需重定位) → 广播 → 状态卡
+#   5. Patch I（v4.7.1 修正）：updateConfig 写回 allowList 前恢复存量，
+#      3f 改用正则容错缩进（原精确锚点不匹配构建失败）
+#   6. 包名 com.kooritea.fcmfix；API 101；版本 26082502/"260825-r2"
+# 残余修复：A/B/C/D/E/F/G/H 全保留
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
 # 安装：卸载旧 fcmfix → 安装 → LSPosed 勾选
@@ -717,16 +715,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.7：26082501 / "260825-r1"）----
+          # ---- 1) 版本号提升（v4.7.1：26082502 / "260825-r2"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082501')
+          t2 = t.replace('versionCode 53', 'versionCode 26082502')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r1"')
+          t2 = t.replace('versionName "dev"', 'versionName "260825-r2"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082501 versionName=260825-r1")
+          print("patched app/build.gradle: versionCode=26082502 versionName=260825-r2")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -1044,22 +1042,18 @@ jobs:
           assert t.count(anchor3) == 1, "configLoaded anchor not found"
           t = t.replace(anchor3, "        this.configLoaded = true;\n" + anchor3)
 
-          # ---- 3f) Patch I：updateConfig 写回 allowList 前恢复存量（防误清）----
-          anchor4 = ("        if (pref == null) {\n"
-                     "            throw new IllegalStateException(\"XposedService 未连接，无法写入远程配置\");\n"
-                     "        }\n"
-                     "        this.config.put(\"allowList\", new JSONArray(this.allowList));")
-          assert t.count(anchor4) == 1, "updateConfig allowList anchor not found"
-          t = t.replace(anchor4,
-              "        if (pref == null) {\n"
-              "            throw new IllegalStateException(\"XposedService 未连接，无法写入远程配置\");\n"
-              "        }\n"
-              "        if (this.allowList.isEmpty() && !this.configLoaded) {\n"
-              "            java.util.Set<String> remote = pref.getStringSet(\"allowList\", null);\n"
-              "            if (remote != null) this.allowList.addAll(remote);\n"
-              "        }\n"
-              "        this.configLoaded = true;\n"
-              "        this.config.put(\"allowList\", new JSONArray(this.allowList));")
+          # ---- 3f) Patch I：updateConfig 写回 allowList 前恢复存量（正则容错缩进）----
+          pat4 = re.compile(r'(throw new IllegalStateException\("XposedService 未连接，无法写入远程配置"\);\s*\n(\s*)\})')
+          def repl4(m):
+              ind = m.group(2)  # "}" 前缩进（= if 块闭合大括号缩进）
+              return m.group(1) + '\n' + \
+                  ind + 'if (this.allowList.isEmpty() && !this.configLoaded) {\n' + \
+                  ind + '    java.util.Set<String> remote = pref.getStringSet("allowList", null);\n' + \
+                  ind + '    if (remote != null) this.allowList.addAll(remote);\n' + \
+                  ind + '}\n' + \
+                  ind + 'this.configLoaded = true;'
+          t, n = pat4.subn(repl4, t, count=1)
+          assert n == 1, "updateConfig allowList restore anchor not found"
 
           p.write_text(t)
           print("patched MainActivity.java (status card 中文 + GMS连接行 + Patch I + adapter rebuild)")
