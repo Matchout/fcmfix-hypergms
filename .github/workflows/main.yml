@@ -1,18 +1,19 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.8（libxposed API 101）
+# fcmfix × HyperGMS KeepAlive 合并版 v4.8.1（libxposed API 101）
 # -------------------------------------------------------------
 # 特性：
 #   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
 #   2. HyperGMS 澎湃保活 + CN GMS Unlocker（SystemConfig 国行标志移除）
 #   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中 + 版本号）
-#   4. v4.8 重构（修正版定稿）：
-#      ✂ 砍：GMS 诊断链全部（chvf/fcmfetch/自愈/状态重连/静默重连）
-#        ——返还连接恢复职责给 fcmfix 看门狗 + GMS 心跳
-#       ➕ 留：system 侧 C2DM 观测（c2dm 时间戳 → 状态卡"GMS 活跃：
-#         X 秒前有 FCM 推送"），单一稳定通路，永不"等待上报"
-#   5. 全部走 "system → Settings.Global → 2s 轮询" 单一通路
+#   4. system 侧 C2DM 观测（GMS 活跃行，单一稳定通路）
+#   5. v4.8.1 修复：
+#      ☑ CheckBox 点击回归——v4.6 重写 app_item.xml 时漏掉
+#         android:clickable=false / focusable=false /
+#         focusableInTouchMode=false，导致 CheckBox 自己消费点击、
+#         不触发整行 onClickListener → updateConfig 不执行 → 取消
+#         勾选无法持久化。已按原版补回三属性，勾选/取消恢复正常。
 #   6. 残余修复：D/E/F/I/K + 版本显示 全保留
-#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082509/"260825-r9"
+#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082901/"260829-r1"
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
 # 安装：卸载旧 fcmfix → 安装 → LSPosed 勾选
@@ -594,16 +595,16 @@ jobs:
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.8：26082509 / "260825-r9"）----
+          # ---- 1) 版本号提升（v4.8.1：26082901 / "260829-r1"）----
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082509')
+          t2 = t.replace('versionCode 53', 'versionCode 26082901')
           assert t2 != t, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260825-r9"')
+          t2 = t.replace('versionName "dev"', 'versionName "260829-r1"')
           assert t2 != t, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082509 versionName=260825-r9")
+          print("patched app/build.gradle: versionCode=26082901 versionName=260829-r1")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -644,7 +645,7 @@ jobs:
           ly.write_text(new_layout)
           print("rewrote activity_main.xml (vertical header)")
 
-          # ---- 2b) 重写 app_item.xml（弹性布局：长名省略号，FCM徽标不被挤掉）----
+          # ---- 2b) 重写 app_item.xml（弹性布局 + CheckBox 点击透传修复）----
           ai = root / "app/src/main/res/layout/app_item.xml"
           ai.parent.mkdir(parents=True, exist_ok=True)
           new_item = '''<?xml version="1.0" encoding="utf-8"?>
@@ -710,11 +711,14 @@ jobs:
                   android:id="@+id/isAllow"
                   android:layout_width="wrap_content"
                   android:layout_height="wrap_content"
-                  android:layout_marginStart="8dp" />
+                  android:layout_marginStart="8dp"
+                  android:focusable="false"
+                  android:focusableInTouchMode="false"
+                  android:clickable="false" />
           </LinearLayout>
           '''
           ai.write_text(new_item)
-          print("rewrote app_item.xml (flexible layout)")
+          print("rewrote app_item.xml (flexible layout + checkbox pass-through)")
 
           # ---- 3) MainActivity：注入中文状态卡 + 系统侧观测显示 + 配置补丁 ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
@@ -802,7 +806,6 @@ jobs:
                               long age = (System.currentTimeMillis() - ts) / 1000;
                               sb.append("\\n最近命中：").append(age < 90 ? age + " 秒前" : (age / 60) + " 分钟前");
                           }
-                          // 系统侧观测：C2DM 最近推送时间 = GMS 在线证据
                           long c2dm = o.optLong("c2dm", 0);
                           if (c2dm > 0) {
                               long age = (System.currentTimeMillis() - c2dm) / 1000;
