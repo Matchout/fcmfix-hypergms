@@ -132,6 +132,7 @@ jobs:
                   statusKey = "hypergms_status_sys";
                   ClassLoader cl = param.getClassLoader();
                   hookGreeze(cl);
+                  hookAurogonImmobulus(cl);
                   hookDomesticPolicy(cl);
                   hookListAppsBlacklist(cl);
                   hookAwareResource(cl);
@@ -312,22 +313,43 @@ jobs:
                           logError("GreezeManagerService#deferBroadcastForMiui", t);
                       }
                       try {
-                          Method m = cls.getDeclaredMethod("triggerGMSLimitAction", boolean.class);
+                          Method m = cls.getDeclaredMethod("triggerGMSLimitAction");
                           deoptimize(m);
                           hook(m).intercept(chain -> {
-                              Object[] args = chain.getArgs().toArray();
-                              args[0] = Boolean.FALSE;
                               hit("triggerLimit");
-                              return chain.proceed(args);
+                              return null;
                           });
                           installedCount++;
                       } catch (java.lang.NoSuchMethodException nsme) {
-                          log(Log.INFO, TAG, "skip triggerGMSLimitAction (not present on this ROM)");
+                          log(Log.INFO, TAG, "triggerGMSLimitAction not present on this ROM");
                       } catch (Throwable t) {
                           logError("GreezeManagerService#triggerGMSLimitAction", t);
                       }
                   } catch (Throwable t) {
                       logError("GreezeManagerService", t);
+                  }
+              }
+
+              private void hookAurogonImmobulus(ClassLoader cl) {
+                  try {
+                      Class<?> aim = Class.forName("com.miui.server.greeze.AurogonImmobulusMode", false, cl);
+                      try {
+                          Method m = aim.getDeclaredMethod("removeAurogonAllowList", String.class);
+                          deoptimize(m);
+                          hook(m).intercept(chain -> {
+                              Object a = chain.getArg(0);
+                              if (GMS.equals(a)) {
+                                  hit("aurRemoveBlock");
+                                  return null;
+                              }
+                              return chain.proceed();
+                          });
+                          installedCount++;
+                      } catch (Throwable t) {
+                          logError("AurogonImmobulusMode#removeAurogonAllowList", t);
+                      }
+                  } catch (Throwable t) {
+                      logError("AurogonImmobulusMode", t);
                   }
               }
 
@@ -975,6 +997,7 @@ jobs:
           print("patched ReconnectManagerFix.java (diagnostics button guard)")
           PY_EOF
           python3 patch.py
+
 
       # ---------- 注册第二入口 + 调整 module.prop/scope.list ----------
       - name: Register entry and patch xposed metadata
