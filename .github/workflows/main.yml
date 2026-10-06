@@ -614,21 +614,28 @@ jobs:
       - name: Patch version, rewrite layouts, inject status card, patch upstream
         run: |
           set -euo pipefail
+          export MODULE_VERSION_CODE="$(date +%y%m%d)01"
+          export MODULE_VERSION_NAME="$(date +%y%m%d)-r${{ github.run_number }}"
+          echo "versionCode=$MODULE_VERSION_CODE versionName=$MODULE_VERSION_NAME"
           cat > patch.py <<'PY_EOF'
           import re, pathlib
 
           root = pathlib.Path("src")
 
-          # ---- 1) 版本号提升（v4.8.1：26082901 / "260829-r1"）----
+          # ---- 1) 版本号提升（环境变量注入，不硬编码）----
+          import os
+          vc = os.environ.get("MODULE_VERSION_CODE", "").strip()
+          vn = os.environ.get("MODULE_VERSION_NAME", "").strip()
+          assert vc and vn, "MODULE_VERSION_CODE / MODULE_VERSION_NAME not set"
           bg = root / "app/build.gradle"
           t = bg.read_text()
-          t2 = t.replace('versionCode 53', 'versionCode 26082901')
-          assert t2 != t, "versionCode anchor not found"
+          t2, n = re.subn(r'versionCode\s+\d+', f'versionCode {vc}', t, count=1)
+          assert n == 1, "versionCode anchor not found"
           t = t2
-          t2 = t.replace('versionName "dev"', 'versionName "260829-r1"')
-          assert t2 != t, "versionName anchor not found"
+          t2, n = re.subn(r'versionName\s+"[^"]*"', f'versionName "{vn}"', t, count=1)
+          assert n == 1, "versionName anchor not found"
           bg.write_text(t2)
-          print("patched app/build.gradle: versionCode=26082901 versionName=260829-r1")
+          print(f"patched app/build.gradle: versionCode={vc} versionName={vn}")
 
           # ---- 2) 重写 activity_main.xml（垂直布局，状态卡不可重叠）----
           ly = root / "app/src/main/res/layout/activity_main.xml"
@@ -821,8 +828,7 @@ jobs:
                           JSONObject o = new JSONObject(sys);
                           int inst = o.optInt("installed", -1);
                           String mark = inst >= 9 ? "✓" : "⚠";
-                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/10 ").append(mark);
-                          if (inst == 9) sb.append("（ROM缺1项·正常）");
+                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/11 ").append(mark);
                           sb.append(" · 省电 ").append(pkStat(pk)).append("\\n");
                           sb.append(formatHits(o.optJSONObject("hits"), SYS_ORDER, "系统命中"));
                           long ts = o.optLong("ts", 0);
