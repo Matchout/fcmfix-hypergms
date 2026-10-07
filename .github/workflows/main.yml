@@ -1,23 +1,12 @@
 # =============================================================
-# fcmfix × HyperGMS KeepAlive 合并版 v4.8.1（libxposed API 101）
-# -------------------------------------------------------------
-# 特性：
-#   1. fcmfix 全功能（ReconnectManagerFix/AutoStartFix/广播/通知/UI）
-#   2. HyperGMS 澎湃保活 + CN GMS Unlocker（SystemConfig 国行标志移除）
-#   3. UI 状态卡（中文分组 + 🟢/✓ + 非零计数 + 最近命中 + 版本号）
-#   4. system 侧 C2DM 观测（GMS 活跃行，单一稳定通路）
-#   5. v4.8.1 修复：
-#      ☑ CheckBox 点击回归——v4.6 重写 app_item.xml 时漏掉
-#         android:clickable=false / focusable=false /
-#         focusableInTouchMode=false，导致 CheckBox 自己消费点击、
-#         不触发整行 onClickListener → updateConfig 不执行 → 取消
-#         勾选无法持久化。已按原版补回三属性，勾选/取消恢复正常。
-#   6. 残余修复：D/E/F/I/K + 版本显示 全保留
-#   7. 包名 com.kooritea.fcmfix；API 101；版本 26082901/"260829-r1"
+# fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
+# 包名 com.kooritea.fcmfix；版本由 MODULE_VERSION_CODE /
+#       MODULE_VERSION_NAME 环境变量注入（workflow 自动生成）
 # 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
 #       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
-# 安装：卸载旧 fcmfix → 安装 → LSPosed 勾选
-#       system / com.miui.powerkeeper / com.google.android.gms → 重启
+# 安装：卸载旧版 → 安装 → LSPosed 勾选 system /
+#       com.miui.powerkeeper / com.google.android.gms → 重启
+# 变更史 / 热区 / 快照记录：见同目录 build.index.md
 # =============================================================
 name: Build Merged FCMFix-HyperGMS
 
@@ -138,7 +127,6 @@ jobs:
                   hookDomesticPolicy(cl);
                   hookListAppsBlacklist(cl);
                   hookAwareResource(cl);
-                  hookCheckAutoStart(cl);
                   hookProcessPolicy(cl);
                   hookAmsBroadcast(cl);
                   hookSystemConfig(cl);
@@ -315,10 +303,33 @@ jobs:
                           logError("GreezeManagerService#deferBroadcastForMiui", t);
                       }
                       try {
-                          Method m = cls.getDeclaredMethod("triggerGMSLimitAction");
+                          Method m;
+                          try {
+                              m = cls.getDeclaredMethod("triggerGMSLimitAction", boolean.class);
+                          } catch (NoSuchMethodException e) {
+                              m = cls.getDeclaredMethod("triggerGMSLimitAction");
+                          }
+                          Field fLimitTmp = null;
+                          try {
+                              fLimitTmp = cls.getDeclaredField("mGmsLimitEnabled");
+                              fLimitTmp.setAccessible(true);
+                          } catch (Throwable ignored) {
+                          }
+                          final Field fLimit = fLimitTmp;
                           deoptimize(m);
                           hook(m).intercept(chain -> {
                               hit("triggerLimit");
+                              if (fLimit != null) {
+                                  try {
+                                      fLimit.setBoolean(chain.getThisObject(), false);
+                                  } catch (Throwable ignored) {
+                                  }
+                              }
+                              if (!chain.getArgs().isEmpty()) {
+                                  Object[] args = chain.getArgs().toArray();
+                                  args[0] = Boolean.FALSE;
+                                  return chain.proceed(args);
+                              }
                               return null;
                           });
                           installedCount++;
@@ -373,6 +384,27 @@ jobs:
               private void hookListAppsBlacklist(ClassLoader cl) {
                   hookBlacklistField(cl, "com.miui.server.greeze.power.ListAppsManager",
                           "mSystemBlackList", "ListAppsManager.mSystemBlackList");
+                  try {
+                      Class<?> lam = Class.forName("com.miui.server.greeze.power.ListAppsManager", false, cl);
+                      Method m = lam.getDeclaredMethod("isInWhiteList", String.class);
+                      Field fUseData = lam.getDeclaredField("mUseDataWhiteList");
+                      fUseData.setAccessible(true);
+                      deoptimize(m);
+                      hook(m).intercept(chain -> {
+                          try {
+                              Object set = fUseData.get(chain.getThisObject());
+                              if (set instanceof java.util.Set) {
+                                  ((java.util.Set<Object>) set).add(GMS);
+                                  hit("useDataWhiteList");
+                              }
+                          } catch (Throwable ignored) {
+                          }
+                          return chain.proceed();
+                      });
+                      installedCount++;
+                  } catch (Throwable t) {
+                      logError("ListAppsManager#isInWhiteList", t);
+                  }
               }
 
               private void hookAwareResource(ClassLoader cl) {
@@ -405,43 +437,6 @@ jobs:
                       if (hooked) installedCount++;
                   } catch (Throwable t) {
                       logError(section, t);
-                  }
-              }
-
-              private void hookCheckAutoStart(ClassLoader cl) {
-                  try {
-                      Class<?> bq = Class.forName("com.android.server.am.BroadcastQueue", false, cl);
-                      Class<?> br = Class.forName("com.android.server.am.BroadcastRecord", false, cl);
-                      Class<?> stub = Class.forName("com.android.server.am.BroadcastQueueModernStubImpl", false, cl);
-                      Field fCaller = br.getDeclaredField("callerPackage");
-                      fCaller.setAccessible(true);
-                      Field fIntent = br.getDeclaredField("intent");
-                      fIntent.setAccessible(true);
-                      Method m = stub.getDeclaredMethod(
-                              "checkApplicationAutoStart", bq, br, android.content.pm.ResolveInfo.class);
-                      deoptimize(m);
-                      hook(m).intercept(chain -> {
-                          Object rec = chain.getArg(1);
-                          boolean pass = false;
-                          try {
-                              Object caller = fCaller.get(rec);
-                              Object intentObj = fIntent.get(rec);
-                              if (GMS.equals(caller) && intentObj instanceof Intent
-                                      && C2DM_RECEIVE.equals(((Intent) intentObj).getAction())) {
-                                  pass = true;
-                              }
-                          } catch (Throwable t) {
-                              logError("checkApplicationAutoStart", t);
-                          }
-                          if (pass) {
-                              hit("checkAutoStart");
-                              return Boolean.TRUE;
-                          }
-                          return chain.proceed();
-                      });
-                      installedCount++;
-                  } catch (Throwable t) {
-                      logError("BroadcastQueueModernStubImpl.checkApplicationAutoStart", t);
                   }
               }
 
@@ -793,7 +788,6 @@ jobs:
 
               private static final String[][] SYS_ORDER = {
                       { "c2dmAllowlist", "C2DM临免放行" },
-                      { "checkAutoStart", "自启动放行" },
                       { "isAllowBroadcast", "广播放行" },
                       { "blacklistRemove", "冻结名单移除" },
                       { "deferGreeze", "广播不延迟" },
@@ -801,6 +795,7 @@ jobs:
                       { "whiteListInject", "进程白名单" },
                       { "triggerLimit", "GMS限流拦截" },
                       { "unlockCngms", "国行标志移除" },
+                      { "useDataWhiteList", "流量白名单" },
               };
               private static final String[][] PK_ORDER = {
                       { "netdAccept", "保活网链ACCEPT" },
