@@ -190,37 +190,70 @@ jobs:
               }
 
               // ================= powerkeeper =================
-              private void hookPowerkeeper(ClassLoader cl) {
+              private void hookPowerkeeper(ClassLoader cl) {  // OS4: setGmsDnsBlockerState + updateFrameworkGmsNetStatus
                   try {
                       Class<?> netd = Class.forName("com.miui.powerkeeper.utils.NetdExecutor", false, cl);
-                      Method m = netd.getDeclaredMethod("initGmsChain", String.class, int.class, String.class);
+                      Method m;
+                      boolean dnsStyle;
+                      try {
+                          m = netd.getDeclaredMethod("setGmsDnsBlockerState", int.class, boolean.class);
+                          dnsStyle = true;
+                      } catch (NoSuchMethodException e) {
+                          m = netd.getDeclaredMethod("initGmsChain", String.class, int.class, String.class);
+                          dnsStyle = false;
+                      }
+                      final boolean dnsFlag = dnsStyle;
                       deoptimize(m);
                       hook(m).intercept(chain -> {
                           Object[] args = chain.getArgs().toArray();
-                          args[2] = "ACCEPT";
+                          if (dnsFlag) {
+                              args[1] = Boolean.FALSE;
+                          } else {
+                              args[2] = "ACCEPT";
+                          }
                           hit("netdAccept");
                           return chain.proceed(args);
                       });
                       installedPkCount++;
                   } catch (Throwable t) {
-                      logError("NetdExecutor.initGmsChain", t);
+                      logError("NetdExecutor.setGmsDnsBlockerState", t);
                   }
                   try {
                       Class<?> obs = Class.forName("com.miui.powerkeeper.utils.GmsObserver", false, cl);
-                      String[] names = {"updateGmsAlarm", "updateGmsNetWork", "updateGoogleReletivesWakelock"};
-                      for (String name : names) {
-                          try {
-                              Method m = obs.getDeclaredMethod(name, boolean.class);
-                              deoptimize(m);
-                              hook(m).intercept(chain -> {
-                                  Object[] args = chain.getArgs().toArray();
-                                  args[0] = Boolean.FALSE;
-                                  hit("gmsObserver");
-                                  return chain.proceed(args);
-                              });
-                              installedPkCount++;
-                          } catch (Throwable t) {
-                              logError("GmsObserver." + name, t);
+                      Method primary;
+                      boolean fwStyle;
+                      try {
+                          primary = obs.getDeclaredMethod("updateFrameworkGmsNetStatus", boolean.class);
+                          fwStyle = true;
+                      } catch (NoSuchMethodException e) {
+                          primary = obs.getDeclaredMethod("updateGmsAlarm", boolean.class);
+                          fwStyle = false;
+                      }
+                      final boolean fwFlag = fwStyle;
+                      deoptimize(primary);
+                      hook(primary).intercept(chain -> {
+                          Object[] args = chain.getArgs().toArray();
+                          args[0] = Boolean.FALSE;
+                          hit("gmsObserver");
+                          return chain.proceed(args);
+                      });
+                      installedPkCount++;
+                      if (!fwFlag) {
+                          String[] names = {"updateGmsNetWork", "updateGoogleReletivesWakelock"};
+                          for (String name : names) {
+                              try {
+                                  Method m2 = obs.getDeclaredMethod(name, boolean.class);
+                                  deoptimize(m2);
+                                  hook(m2).intercept(chain -> {
+                                      Object[] args = chain.getArgs().toArray();
+                                      args[0] = Boolean.FALSE;
+                                      hit("gmsObserver");
+                                      return chain.proceed(args);
+                                  });
+                                  installedPkCount++;
+                              } catch (Throwable t) {
+                                  logError("GmsObserver." + name, t);
+                              }
                           }
                       }
                   } catch (Throwable t) {
@@ -338,6 +371,21 @@ jobs:
                       } catch (Throwable t) {
                           logError("GreezeManagerService#triggerGMSLimitAction", t);
                       }
+                      try {
+                          Method m = cls.getDeclaredMethod("updateGmsNetStatus", boolean.class);
+                          deoptimize(m);
+                          hook(m).intercept(chain -> {
+                              hit("gmsNetStatus");
+                              Object[] args = chain.getArgs().toArray();
+                              args[0] = Boolean.FALSE;
+                              return chain.proceed(args);
+                          });
+                          installedCount++;
+                      } catch (java.lang.NoSuchMethodException nsme) {
+                          log(Log.INFO, TAG, "updateGmsNetStatus not present on this ROM");
+                      } catch (Throwable t) {
+                          logError("GreezeManagerService#updateGmsNetStatus", t);
+                      }
                   } catch (Throwable t) {
                       logError("GreezeManagerService", t);
                   }
@@ -382,17 +430,31 @@ jobs:
               }
 
               private void hookListAppsBlacklist(ClassLoader cl) {
+                  String blackField = "SYSTEM_BLACK_LIST";
+                  try {
+                      Class.forName("com.miui.server.greeze.power.ListAppsManager", false, cl)
+                              .getDeclaredField("SYSTEM_BLACK_LIST");
+                  } catch (Throwable ignored) {
+                      blackField = "mSystemBlackList";
+                  }
                   hookBlacklistField(cl, "com.miui.server.greeze.power.ListAppsManager",
-                          "mSystemBlackList", "ListAppsManager.mSystemBlackList");
+                          blackField, "ListAppsManager." + blackField);
                   try {
                       Class<?> lam = Class.forName("com.miui.server.greeze.power.ListAppsManager", false, cl);
                       Method m = lam.getDeclaredMethod("isInWhiteList", String.class);
-                      Field fUseData = lam.getDeclaredField("mUseDataWhiteList");
+                      String whiteField = "USE_DATA_WHITE_LIST";
+                      try {
+                          lam.getDeclaredField("USE_DATA_WHITE_LIST");
+                      } catch (Throwable ignored) {
+                          whiteField = "mUseDataWhiteList";
+                      }
+                      Field fUseData = lam.getDeclaredField(whiteField);
                       fUseData.setAccessible(true);
+                      final boolean staticWhite = java.lang.reflect.Modifier.isStatic(fUseData.getModifiers());
                       deoptimize(m);
                       hook(m).intercept(chain -> {
                           try {
-                              Object set = fUseData.get(chain.getThisObject());
+                              Object set = fUseData.get(staticWhite ? null : chain.getThisObject());
                               if (set instanceof java.util.Set) {
                                   ((java.util.Set<Object>) set).add(GMS);
                                   hit("useDataWhiteList");
@@ -423,7 +485,7 @@ jobs:
                           hook(ctor).intercept(chain -> {
                               Object result = chain.proceed();
                               try {
-                                  Object value = f.get(chain.getThisObject());
+                                  Object value = f.get(java.lang.reflect.Modifier.isStatic(f.getModifiers()) ? null : chain.getThisObject());
                                   if (value instanceof List) {
                                       if (((List<Object>) value).remove(GMS)) hit("blacklistRemove");
                                   }
@@ -794,6 +856,7 @@ jobs:
                       { "deferDomestic", "国产拦截绕过" },
                       { "whiteListInject", "进程白名单" },
                       { "triggerLimit", "GMS限流拦截" },
+                      { "gmsNetStatus", "GMS网络限制" },
                       { "unlockCngms", "国行标志移除" },
                       { "useDataWhiteList", "流量白名单" },
               };
@@ -823,7 +886,7 @@ jobs:
                           JSONObject o = new JSONObject(sys);
                           int inst = o.optInt("installed", -1);
                           String mark = inst >= 9 ? "✓" : "⚠";
-                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/11 ").append(mark);
+                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/12 ").append(mark);
                           sb.append(" · 省电 ").append(pkStat(pk)).append("\\n");
                           sb.append(formatHits(o.optJSONObject("hits"), SYS_ORDER, "系统命中"));
                           long ts = o.optLong("ts", 0);
@@ -854,7 +917,7 @@ jobs:
                   try {
                       JSONObject o = new JSONObject(pk);
                       int inst = o.optInt("installed", -1);
-                      return (inst == -1 ? "-" : String.valueOf(inst)) + "/5 " + (inst >= 5 ? "✓" : "⚠");
+                      return (inst == -1 ? "-" : String.valueOf(inst)) + "/3 " + (inst >= 3 ? "✓" : "⚠");
                   } catch (Throwable t) {
                       return "-";
                   }
