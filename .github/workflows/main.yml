@@ -85,6 +85,12 @@ jobs:
           public final class HyperGmsEntry extends XposedModule {
 
               private static final String TAG = "HyperGMS";
+
+              // 热路径 deopt 开关（性能实验）：AMS.broadcastIntentWithFeature 与
+              // GreezeManagerService.isAllowBroadcast 方法体大、调用点多，不会被 ART 内联，
+              // deopt 的净效果是让每次广播都退化成解释执行。现置 false 观察 hook 是否仍触发；
+              // 若面板 c2dmAllowlist / isAllowBroadcast 计数不再增长，改回 true。
+              private static final boolean DEOPT_HOT_PATHS = false;
               private static final String GMS = "com.google.android.gms";
               private static final String GMS_PERSISTENT = "com.google.android.gms.persistent";
               private static final String C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
@@ -288,7 +294,12 @@ jobs:
                                   "isAllowBroadcast", int.class, String.class, int.class, String.class, String.class);
                           Method mGetPkg = cls.getDeclaredMethod("getPackageNameFromUid", int.class);
                           mGetPkg.setAccessible(true);
-                          deoptimize(mAllow);
+                          if (DEOPT_HOT_PATHS) {
+                              boolean ok = deoptimize(mAllow);
+                              log(Log.INFO, TAG, "deopt Greeze.isAllowBroadcast=" + ok);
+                          } else {
+                              log(Log.INFO, TAG, "skip deopt Greeze.isAllowBroadcast (hot-path deopt disabled)");
+                          }
                           hook(mAllow).intercept(chain -> {
                               String callee = null;
                               try {
@@ -549,7 +560,12 @@ jobs:
                       fInfo.setAccessible(true);
                       Field fCtx = ams.getDeclaredField("mContext");
                       fCtx.setAccessible(true);
-                      deoptimize(m);
+                      if (DEOPT_HOT_PATHS) {
+                          boolean ok = deoptimize(m);
+                          log(Log.INFO, TAG, "deopt AMS." + wantName + "=" + ok);
+                      } else {
+                          log(Log.INFO, TAG, "skip deopt AMS." + wantName + " (hot-path deopt disabled)");
+                      }
                       hook(m).intercept(chain -> {
                           Object intentObj = chain.getArg(intentIdx);
                           if (intentObj instanceof Intent
@@ -1079,7 +1095,7 @@ jobs:
               '    Object gmiInst = XposedHelpers.callStaticMethod(gmiCls, "getInstance");',
               '    if (gmiInst != null) {',
               '        XposedHelpers.callMethod(gmiInst, "thawUid", calleeUid, 1000, "broadcast");',
-              '        printLog("[thaw] " + target + " uid=" + calleeUid, true);',
+              '        printLog("[thaw] " + target + " uid=" + calleeUid, false);',
               '    }',
               '} catch (Throwable ignored) {',
               '}',
@@ -1088,6 +1104,17 @@ jobs:
           t = t[:line_end] + thaw_block + t[line_end:]
           asf.write_text(t)
           print("patched AutoStartFix.java (thaw uid before setResult(false))")
+
+          # ---- 7) AutoStartManagerServiceStubImpl.isAllowStartService 的放行日志降级：
+          #         该 intent 在 HyperOS 4 上 action 恒为 null（日志表现为 [null]），
+          #         无法用 isFCMIntent 收窄；而 sendBroadcast 在 system_server 每次命中都要
+          #         进一次 AMS 广播队列（实测峰值 0.38 条/秒）。改为 XposedBridge.log。
+          t = asf.read_text()
+          old_log = 'printLog("[" + intent.getAction() + "]AutoStartManagerServiceStubImpl.isAllowStartService package_name: " + target, true);'
+          new_log = 'printLog("[" + intent.getAction() + "]AutoStartManagerServiceStubImpl.isAllowStartService package_name: " + target, false);'
+          assert old_log in t, "isAllowStartService printLog anchor not found"
+          asf.write_text(t.replace(old_log, new_log, 1))
+          print("patched AutoStartFix.java (isAllowStartService log -> non-broadcast)")
           PY_EOF
           python3 patch.py
 
