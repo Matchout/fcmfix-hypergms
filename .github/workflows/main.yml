@@ -1,62 +1,24 @@
 # =============================================================
 # fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
 # r35 基线。作用域仅 system 和 com.miui.powerkeeper，覆盖升级前核对证书。
-# 一次性初始化，禁止覆盖已有签名。
+# 长期签名：备份 signing-v1 分支的 signing.p12.gpg 和仓库 Secret FCMFIX_SIGNING_PASS。
+# GPG 使用原口令，PKCS12 密码为原口令 UTF-8 字节的 SHA-256 小写十六进制值（不带换行）。
+# 不要删除签名备份分支或更换口令。签名材料不可用时停止发布，绝不自动换钥。
 name: Build Merged FCMFix-HyperGMS
 
 on:
   push:
-    branches: [main, master, optimize/r35-stability]
+    branches: [main, optimize/r35-stability]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  initialize:
-    if: github.ref == 'refs/heads/optimize/r35-stability' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Generate signing identity once and back up only encrypted bytes
-        env:
-          SIGN_PASS: ${{ secrets.FCMFIX_SIGNING_PASS }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          umask 077
-          [[ ${#SIGN_PASS} -ge 24 && "$SIGN_PASS" != *$'\n'* && "$SIGN_PASS" != *$'\r'* ]] || { echo "::error::Check FCMFIX_SIGNING_PASS format"; exit 1; }
-          tmp="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXX")"
-          trap 'rm -rf "$tmp"' EXIT
-          export GNUPGHOME="$tmp/gpg"
-          mkdir "$GNUPGHOME"
-          cd "$tmp"
-          gh auth setup-git
-          git init -q -b signing-v1 vault
-          cd vault
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          refs=$(git ls-remote origin refs/heads/signing-v1)
-          [[ -z "$refs" ]] || { echo "::error::Signing branch already exists"; exit 1; }
-          export STORE_PASS="$(printf '%s' "$SIGN_PASS" | sha256sum | cut -d' ' -f1)"
-          keytool -genkeypair -alias merged -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 20000 \
-            -keystore "$tmp/key.p12" -storepass:env STORE_PASS -dname "CN=Matchout FCMFix HyperGMS"
-          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 \
-            --s2k-count 65011712 -o signing.p12.gpg "$tmp/key.p12" <<< "$SIGN_PASS"
-          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --decrypt signing.p12.gpg <<< "$SIGN_PASS" | cmp - "$tmp/key.p12"
-          keytool -exportcert -keystore "$tmp/key.p12" -alias merged -storepass:env STORE_PASS | sha256sum | cut -d' ' -f1 > certificate.sha256
-          unset SIGN_PASS STORE_PASS
-          git add signing.p12.gpg certificate.sha256
-          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "Encrypted Android signing backup v1"
-          git push origin HEAD:refs/heads/signing-v1
-          git rev-parse HEAD
-          cat certificate.sha256
   build:
-    if: false
     runs-on: ubuntu-latest
     env:
       UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
-      EXPECTED_CERT: 7a54793c2da952aa7676a3405a4f980123ed1845901c7736ad28d66c87cd6d76
     steps:
       - uses: actions/setup-java@v4
         with:
@@ -1319,3 +1281,78 @@ jobs:
           done
           sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Pass unsigned APK to isolated signing job
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-input-${{ github.run_id }}
+          path: src/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/optimize/r35-stability'
+    runs-on: ubuntu-latest
+    env:
+      SIGNING_COMMIT: 7c73bbd3f0cb949d55dd8008a80c3b87b111539b
+      EXPECTED_CERT: 485d1f5a3ce9a6740427fd6502b59cef372cb9584e07cfd1854b4712978d00e2
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-input-${{ github.run_id }}
+          path: input
+      - name: Fetch pinned encrypted keystore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/signing.p12.gpg?ref=$SIGNING_COMMIT" > "$RUNNER_TEMP/signing.p12.gpg"
+          test -s "$RUNNER_TEMP/signing.p12.gpg"
+          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "BT=$bt" >> "$GITHUB_ENV"
+          "$bt/zipalign" -f -p 4 input/app-release-unsigned.apk aligned.apk
+      - name: Sign only with the pinned v1 identity
+        env:
+          SIGN_PASS: ${{ secrets.FCMFIX_SIGNING_PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SIGN_PASS" || { echo "::error::FCMFIX_SIGNING_PASS is missing"; exit 1; }
+          tmp="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          export GNUPGHOME="$tmp/gnupg"
+          mkdir "$GNUPGHOME"
+          ks="$tmp/signing.p12"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 -o "$ks" \
+            --decrypt "$RUNNER_TEMP/signing.p12.gpg" <<< "$SIGN_PASS"
+          export STORE_PASS="$(printf '%s' "$SIGN_PASS" | sha256sum | cut -d' ' -f1)"
+          unset SIGN_PASS
+          cert=$(keytool -exportcert -keystore "$ks" -alias merged -storepass:env STORE_PASS | sha256sum | cut -d' ' -f1)
+          [[ "$cert" == "$EXPECTED_CERT" ]] || { echo "::error::Unexpected certificate"; exit 1; }
+          "$BT/apksigner" sign --ks "$ks" --ks-pass env:STORE_PASS --key-pass env:STORE_PASS \
+            --ks-key-alias merged --v1-signing-enabled true --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled false \
+            --out "FCMFix-HyperGMS-r${GITHUB_RUN_NUMBER}.apk" aligned.apk
+
+      - name: Verify APK signature, identity and version
+        run: |
+          set -euo pipefail
+          apk="FCMFix-HyperGMS-r${GITHUB_RUN_NUMBER}.apk"
+          "$BT/zipalign" -c -p 4 "$apk"
+          "$BT/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk" | tee certs.txt
+          for v in 1 2 3; do grep -E "^Verified using v$v scheme .*: true$" certs.txt; done
+          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" certs.txt
+          "$BT/aapt" dump badging "$apk" > badging.txt
+          {
+            grep -F "package: name='com.kooritea.fcmfix' versionCode='$((26111301 + GITHUB_RUN_NUMBER))'" badging.txt
+            echo "Signing certificate SHA-256: $EXPECTED_CERT"
+            sha256sum "$apk"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FCMFix-HyperGMS-r${{ github.run_number }}-signed
+          path: FCMFix-HyperGMS-r${{ github.run_number }}.apk
+          if-no-files-found: error
