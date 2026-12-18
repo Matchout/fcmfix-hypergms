@@ -33,8 +33,8 @@
 
 ## 维护入口
 
-- [Hook 档案与历史取舍](docs/HOOKS.md) · [真机测试](docs/TESTING.md)
+- [源码结构](docs/ARCHITECTURE.md) · [Hook 档案与历史取舍](docs/HOOKS.md) · [真机测试](docs/TESTING.md)
 - [编译、发布和签名恢复](docs/RELEASING.md) · [协作规范](AGENTS.md)
 - [固定的上游提交](https://github.com/kooritea/fcmfix/tree/e5ba88a668b4b4999bbbd39eefd9236749ed2370) · [上游 MIT 许可](docs/LICENSE-fcmfix.txt)
 
-本仓库保留单文件模块生成流程。上游许可只说明所引用的上游代码，未替其他来源内容另行授予许可。请勿在公开 Issue 上传完整 LSPosed 日志、配置数据库、通知正文或签名材料。
+上游许可只说明所引用的上游代码，未替其他来源内容另行授予许可。请勿在公开 Issue 上传完整 LSPosed 日志、配置数据库、通知正文或签名材料。

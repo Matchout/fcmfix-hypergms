@@ -2,6 +2,10 @@
 
 发布标签用于标识经过选择的稳定构建，r 编号来自 GitHub Actions。下表保留原有开发版本名，编译结果和实测结论分别记录。
 
+## 未发布 · 第三阶段
+
+拆出 Java 入口、状态卡片段、布局和上游补丁脚本，增加完整 app/src 摘要检查。保持 r47 生成结果和两个回退入口。详见[源码结构](docs/ARCHITECTURE.md)。
+
 ## v1.1.0 · r49 · 2026-12-19
 
 [正式版](https://github.com/Matchout/fcmfix-hypergms/releases/tag/v1.1.0) · [主分支构建](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50401509696)

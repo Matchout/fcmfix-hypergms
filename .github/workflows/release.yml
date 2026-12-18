@@ -43,13 +43,9 @@ jobs:
           git show "$sha:.github/workflows/main.yml" > recipe.yml
           grep -Fx "      UPSTREAM_SHA: $up" recipe.yml
           grep -Fx "      UPSTREAM_SHA: $up" .github/workflows/main.yml
-          # A release tag identifies the publishing snapshot. Its module recipe
-          # must still match the original build, even after CI-only edits.
-          for src in recipe.yml .github/workflows/main.yml; do
-            sed -n "/cat > .*HyperGmsEntry.java <<'JAVA_EOF'/,/^          JAVA_EOF$/p; /cat > patch.py <<'PY_EOF'/,/^          PY_EOF$/p; /XD=.*META-INF\/xposed/,/cat .*scope.list/p" "$src" > "$RUNNER_TEMP/$(basename "$src").recipe"
-          done
-          test -s "$RUNNER_TEMP/recipe.yml.recipe"
-          cmp "$RUNNER_TEMP/recipe.yml.recipe" "$RUNNER_TEMP/main.yml.recipe"
+          # The tag may add documentation, but must use the same build inputs.
+          git diff --exit-code --no-ext-diff --quiet "$sha" "$GITHUB_SHA" -- \
+            .github/workflows/main.yml module/ patches/ resources/ scripts/
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > run.json
           jq -e --arg sha "$sha" --argjson n "$n" '
             .head_branch == "main" and .head_sha == $sha and .run_number == $n

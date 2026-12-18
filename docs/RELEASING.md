@@ -12,7 +12,7 @@
 ## 发布检查
 
 1. 先在设备上验证候选版本。只有明确选中的 main 推送构建可发布。拒绝性能分支、手动回退、失败运行和已有标签。发布任务不接触密钥。
-2. 从构建摘要和运行链接填写 tag、run_id、run_number、commit、upstream、apk_sha256。摘要指 APK 本身，不是 Actions 的 ZIP。使用 v主.次.修订 格式，发布前核对版本比上一版更新。标签指向发布快照，模块生成代码须与原构建一致。build-info.json 的 commit 指向 APK 原始提交，release_commit 指向含文档的发布提交。
+2. 从构建摘要和运行链接填写 tag、run_id、run_number、commit、upstream、apk_sha256。摘要指 APK 本身，不是 Actions 的 ZIP。使用 v主.次.修订 格式，发布前核对版本比上一版更新。标签指向发布快照，构建输入须与原构建一致，变更范围见[源码结构](ARCHITECTURE.md)。build-info.json 的 commit 指向 APK 原始提交，release_commit 指向含文档的发布提交。
 3. 保持原签名和 APK 内容，发布时只改下载文件名。Release 应含 APK、SHA256SUMS.txt、build-info.json 及上游许可。下载四个附件到同一目录，执行 `sha256sum -c SHA256SUMS.txt`。Android SDK 用户可用 `apksigner verify --print-certs 文件名.apk` 对照 README 的证书摘要。
 4. 已过期的 Actions 产物不可直接归档。重新构建、核验后用新编号更新清单。若上传中断，先检查是否留下未发布草稿，禁止覆盖已发布版本。
 
