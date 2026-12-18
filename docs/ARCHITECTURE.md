@@ -9,6 +9,7 @@ v1.1.0 保留发布时的单文件构建记录。此后的 main 将可直接审�
 | 页面与列表项 | [activity_main.xml](../resources/layout/activity_main.xml)、[app_item.xml](../resources/layout/app_item.xml) |
 | 版本、配置、上游 Hook 的文本补丁 | [patch.py](../patches/patch.py) |
 | 版本编号、元数据、校验、编译与签名 | [main.yml](../.github/workflows/main.yml) |
+| 普通构建和回退共用的全树校验 | [verify_sources.py](../scripts/verify_sources.py) |
 | 固定历史基线 | [rollback-r46.py](../scripts/rollback-r46.py)，沿用旧文件名，支持 r46 和 r47 |
 
 ## 构建边界

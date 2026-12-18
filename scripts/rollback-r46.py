@@ -5,6 +5,8 @@ import os
 import subprocess
 import textwrap
 
+from verify_sources import verify_sources
+
 UPSTREAM = "e5ba88a668b4b4999bbbd39eefd9236749ed2370"
 RECIPES = {
     "adcca9be5e5cb57574d457a32d772fa6180ca8e3": (
@@ -38,12 +40,7 @@ def restore():
             raise SystemExit("Unexpected action expression")
         cwd = "src" if "working-directory: src" in step else "."
         subprocess.run(["bash", "-e"], input=script, text=True, cwd=cwd, check=True)
-    root = Path("src/app/src")
-    digest = sha256()
-    for p in sorted((p for p in root.rglob("*") if p.is_file()), key=lambda x: x.as_posix()):
-        digest.update(f"{sha256(p.read_bytes()).hexdigest()}  ./{p.relative_to(root)}\n".encode())
-    if digest.hexdigest() != source_sha:
-        raise SystemExit("Generated Android sources differ from baseline")
+    verify_sources(Path("src/app/src"), source_sha)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print(f"Rollback {label} · {baseline} · app/src SHA-256 {source_sha}", file=out)
 

@@ -172,8 +172,7 @@ jobs:
           2a9400cb175b445e22d6523a286d414a2a04df0824cfeb2c8a52d3c867394de8  app/src/main/java/com/kooritea/fcmfix/libxposed/XposedHelpers.java
           HASHES
           # Validate the complete generated Android source tree against r47.
-          (cd app/src && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/app-src.sha256"
-          echo "598a5c923886ee75ccaa922218fd7d4d4671d0b48629222ce7a57ed801879df0  $RUNNER_TEMP/app-src.sha256" | sha256sum -c -
+          python3 ../maintenance/scripts/verify_sources.py app/src 598a5c923886ee75ccaa922218fd7d4d4671d0b48629222ce7a57ed801879df0
 
       # ---------- 用 fcmfix 自带构建栈编译 ----------
       - name: Build with upstream gradle wrapper
