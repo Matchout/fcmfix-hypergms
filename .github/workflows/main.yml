@@ -117,6 +117,8 @@ jobs:
           import java.util.LinkedHashMap;
           import java.util.List;
           import java.util.Map;
+          import java.util.concurrent.ScheduledThreadPoolExecutor;
+          import java.util.concurrent.TimeUnit;
 
           import io.github.libxposed.api.XposedModule;
           import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
@@ -152,7 +154,11 @@ jobs:
               private long lastHitTs;
               private long lastC2dmTs;
               private long lastWriteTs;
-              private Context sysContext;
+              private volatile Context sysContext;
+              // system_server only. Never keep a periodic timer or a wakelock.
+              private ScheduledThreadPoolExecutor statusWriter;
+              private boolean flushPending;
+              private boolean systemReady;
 
               @Override
               public void onPackageReady(PackageReadyParam param) {
@@ -177,43 +183,85 @@ jobs:
                   hookProcessPolicy(cl);
                   hookAmsBroadcast(cl);
                   hookSystemConfig(cl);
-                  installedCurrent = installedCount;
+                  synchronized (hits) {
+                      installedCurrent = installedCount;
+                  }
                   writeStatus(true);
+                  synchronized (hits) {
+                      systemReady = true;
+                  }
                   log(Log.INFO, TAG, "HyperGMS injected into system_server, hooks=" + installedCount);
               }
 
               private void hit(String key) {
+                  boolean schedule = false;
                   synchronized (hits) {
                       hits.put(key, hits.getOrDefault(key, 0) + 1);
+                      lastHitTs = System.currentTimeMillis();
+                      if ("c2dmAllowlist".equals(key)) lastC2dmTs = lastHitTs;
+                      if ("hypergms_status_sys".equals(statusKey)) {
+                          if (!systemReady || flushPending) return;
+                          flushPending = true;
+                          schedule = true;
+                      }
                   }
-                  lastHitTs = System.currentTimeMillis();
-                  if (System.currentTimeMillis() - lastWriteTs > 10000) {
-                      writeStatus(false);
+                  if (!schedule) {
+                      // Keep PowerKeeper's existing event-driven write cadence.
+                      if (System.currentTimeMillis() - lastWriteTs > 10000) writeStatus(false);
+                      return;
+                  }
+                  // Only the first hit per batch submits work, never under the counter lock.
+                  try {
+                      if (statusWriter == null) {
+                          ScheduledThreadPoolExecutor writer = new ScheduledThreadPoolExecutor(1, task -> {
+                              Thread thread = new Thread(task, "FCMFix-status");
+                              thread.setDaemon(true);
+                              return thread;
+                          });
+                          writer.setKeepAliveTime(60, TimeUnit.SECONDS);
+                          writer.allowCoreThreadTimeOut(true);
+                          statusWriter = writer;
+                      }
+                      statusWriter.schedule(() -> writeStatus(false), 10, TimeUnit.SECONDS);
+                  } catch (RuntimeException e) {
+                      synchronized (hits) { flushPending = false; }
                   }
               }
 
               private void writeStatus(boolean force) {
-                  long now = System.currentTimeMillis();
-                  if (!force && now - lastWriteTs < 5000) return;
-                  lastWriteTs = now;
-                  Context ctx = getSysContext();
-                  if (ctx == null) return;
+                  final Map<String, Integer> snapshot;
+                  final long hitTime, c2dmTime;
+                  final int registered;
+                  synchronized (hits) {
+                      if ("hypergms_status_sys".equals(statusKey)) {
+                          if (!force) flushPending = false;
+                      } else {
+                          long now = System.currentTimeMillis();
+                          if (!force && now - lastWriteTs < 5000) return;
+                          lastWriteTs = now;
+                      }
+                      snapshot = new LinkedHashMap<>(hits);
+                      hitTime = lastHitTs;
+                      c2dmTime = lastC2dmTs;
+                      registered = installedCurrent;
+                  }
                   try {
-                      StringBuilder sb = new StringBuilder("{\"installed\":").append(installedCurrent)
-                              .append(",\"ts\":").append(lastHitTs)
-                              .append(",\"c2dm\":").append(lastC2dmTs)
+                      Context ctx = getSysContext();
+                      if (ctx == null) return;
+                      StringBuilder sb = new StringBuilder(384).append("{\"installed\":").append(registered)
+                              .append(",\"ts\":").append(hitTime)
+                              .append(",\"c2dm\":").append(c2dmTime)
                               .append(",\"hits\":{");
-                      synchronized (hits) {
-                          boolean first = true;
-                          for (Map.Entry<String, Integer> e : hits.entrySet()) {
-                              if (!first) sb.append(',');
-                              sb.append('"').append(e.getKey()).append("\":").append(e.getValue());
-                              first = false;
-                          }
+                      boolean first = true;
+                      for (Map.Entry<String, Integer> e : snapshot.entrySet()) {
+                          if (!first) sb.append(',');
+                          sb.append('"').append(e.getKey()).append("\":").append(e.getValue());
+                          first = false;
                       }
                       sb.append("}}");
                       Settings.Global.putString(ctx.getContentResolver(), statusKey, sb.toString());
-                  } catch (Throwable t) {
+                  } catch (Throwable ignored) {
+                      // Diagnostics must never prevent delivery.
                   }
               }
 
@@ -342,6 +390,16 @@ jobs:
                               log(Log.INFO, TAG, "skip deopt Greeze.isAllowBroadcast (hot-path deopt disabled)");
                           }
                           hook(mAllow).intercept(chain -> {
+                              Object action = chain.getArg(4);
+                              if (C2DM_RECEIVE.equals(action)) {
+                                  if (!GMS.equals(chain.getArg(1))) return chain.proceed();
+                                  hit("isAllowBroadcast");
+                                  return Boolean.TRUE;
+                              }
+                              if (!(action instanceof String) || !GMS_ACTIONS.contains(action)) {
+                                  return chain.proceed();
+                              }
+                              // Only the four GMS lifecycle actions need UID resolution.
                               String callee = null;
                               try {
                                   Object uid = chain.getArg(2);
@@ -355,14 +413,7 @@ jobs:
                               }
                               Object arg3 = chain.getArg(3);
                               if (callee == null && arg3 instanceof String) callee = (String) arg3;
-                              Object arg1 = chain.getArg(1);
-                              Object arg4 = chain.getArg(4);
-                              String pkg1 = arg1 instanceof String ? (String) arg1 : null;
-                              String action = arg4 instanceof String ? (String) arg4 : null;
-                              boolean pass1 = GMS.equals(pkg1) && C2DM_RECEIVE.equals(action);
-                              boolean pass2 = (GMS.equals(callee) || GMS_PERSISTENT.equals(callee))
-                                      && action != null && GMS_ACTIONS.contains(action);
-                              if (pass1 || pass2) {
+                              if (GMS.equals(callee) || GMS_PERSISTENT.equals(callee)) {
                                   hit("isAllowBroadcast");
                                   return Boolean.TRUE;
                               }
@@ -618,7 +669,6 @@ jobs:
                                   Object appInfo = caller == null ? null : fInfo.get(caller);
                                   if (appInfo instanceof ApplicationInfo
                                           && GMS.equals(((ApplicationInfo) appInfo).packageName)) {
-                                      lastC2dmTs = System.currentTimeMillis();
                                       hit("c2dmAllowlist");
                                       if (Build.VERSION.SDK_INT >= 31) {
                                           String pkg = intent.getPackage();
@@ -1253,16 +1303,47 @@ jobs:
           asf.write_text(t)
           print("patched AutoStartFix.java (thaw uid before setResult(false))")
 
-          # ---- 7) AutoStartManagerServiceStubImpl.isAllowStartService 的放行日志降级：
-          #         该 intent 在 HyperOS 4 上 action 恒为 null（日志表现为 [null]），
-          #         无法用 isFCMIntent 收窄；而 sendBroadcast 在 system_server 每次命中都要
-          #         进一次 AMS 广播队列（实测峰值 0.38 条/秒）。改为 XposedBridge.log。
+          # 7) Remove two high-volume success logs only. Keep error and thaw diagnostics.
           t = asf.read_text()
-          old_log = 'printLog("[" + intent.getAction() + "]AutoStartManagerServiceStubImpl.isAllowStartService package_name: " + target, true);'
-          new_log = 'printLog("[" + intent.getAction() + "]AutoStartManagerServiceStubImpl.isAllowStartService package_name: " + target, false);'
-          assert old_log in t, "isAllowStartService printLog anchor not found"
-          asf.write_text(t.replace(old_log, new_log, 1))
-          print("patched AutoStartFix.java (isAllowStartService log -> non-broadcast)")
+          for line in (
+              'printLog("[" + intent.getAction() + "]AutoStartManagerServiceStubImpl.isAllowStartService package_name: " + target, true);',
+              'printLog("[" + intent.getAction() + "]checkApplicationAutoStart package_name: " + target, true);',
+          ):
+              assert t.count(line) == 1, line
+              t = t.replace(line, '// No per-start diagnostic log in system_server.')
+          asf.write_text(t)
+
+          # 8) No GMS diagnostics receiver in this scope. Keep one logcat record, no
+          # nested log broadcast and no duplicate XposedBridge.log (also logcat).
+          mod = asf.with_name("XposedModule.java")
+          t = mod.read_text()
+          anchor = 'Log.d(TAG, text);'
+          assert t.count(anchor) == 1
+          mod.write_text(t.replace(anchor, anchor + '\n        if ("android".equals(getSelfPackageName())) return;'))
+
+          # 9) Single-entry cache for repeated BroadcastRecord.intent lookup.
+          # Always resolve other fields and inherited or shadowed fields as before.
+          helpers = asf.parent.parent / "libxposed/XposedHelpers.java"
+          t = helpers.read_text()
+          anchor = '''public static Object getObjectField(Object obj, String fieldName) {
+                  try {
+                      Field field = findField(obj.getClass(), fieldName);'''
+          assert t.count(anchor) == 1
+          helpers.write_text(t.replace(anchor, '''private static volatile Field cachedIntentField;
+
+              public static Object getObjectField(Object obj, String fieldName) {
+                  try {
+                      Class<?> owner = obj.getClass();
+                      Field field;
+                      if ("intent".equals(fieldName)) {
+                          field = cachedIntentField;
+                          if (field == null || field.getDeclaringClass() != owner) {
+                              field = findField(owner, fieldName);
+                              if (field.getDeclaringClass() == owner) cachedIntentField = field;
+                          }
+                      } else {
+                          field = findField(owner, fieldName);
+                      }'''))
           PY_EOF
           python3 patch.py
 
@@ -1291,20 +1372,22 @@ jobs:
           echo "--- scope.list ---";     cat "$XD/scope.list"
 
       # 只允许有意审查过的核心变更更新下列基线。
-      - name: Check protected r35 files
+      - name: Check protected performance build files
         if: env.ROLLBACK != 'true'
         working-directory: src
         run: |
           set -euo pipefail
           sha256sum -c <<'HASHES'
-          bf50a5be94d5e99cb9ce54030cbcdd275378080fc39ad082b0141c2b18e281f8  app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java
-          9c268635e0e5ee499bf780e353d85a17860838064b55a770e4e6117173f6a488  app/src/main/java/com/kooritea/fcmfix/xposed/AutoStartFix.java
+          16baaabc6d2eaac7fe40e9f1bfafbd7413fa3a9e9759c29fb91a25abe1cf403f  app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java
+          b89b4be109bd3426568bb5f4cab6d24851ef71225d8dbd89511730af8473623f  app/src/main/java/com/kooritea/fcmfix/xposed/AutoStartFix.java
           0e52da74c55892a3cbf3aaa31b613c8cfedd46bd2189753fb069f7479e83bb76  app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java
           414bf27f08352327800fd1f0c0ae1f2997d2f5d13fa3b68f05fa675a86255c37  app/src/main/java/com/kooritea/fcmfix/xposed/ReconnectManagerFix.java
           a3dd6f426520cd78a6cebd123c7f59282ffd2eef0d05e6338c996fa0fca37011  app/src/main/res/layout/app_item.xml
           f48aad9123a6c67b3d70eb7f48437817e3853d5b3e252dffa89bcb6cdb0bd26e  app/src/main/resources/META-INF/xposed/java_init.list
           45b52930f2a260211bb18328ad8884bf3e711896f744d67372db27f447214c23  app/src/main/resources/META-INF/xposed/module.prop
           2771aa2df6dabd7ac25ed032e782700e8b2475aa28cecb6e91147ec8138f8c76  app/src/main/resources/META-INF/xposed/scope.list
+          1d93c78a7f2c4e67cf093954a9436321620b29833f9038a87a1cd2bec50ab32e  app/src/main/java/com/kooritea/fcmfix/xposed/XposedModule.java
+          2a9400cb175b445e22d6523a286d414a2a04df0824cfeb2c8a52d3c867394de8  app/src/main/java/com/kooritea/fcmfix/libxposed/XposedHelpers.java
           HASHES
 
       # ---------- 用 fcmfix 自带构建栈编译 ----------
