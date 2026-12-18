@@ -1343,7 +1343,8 @@ jobs:
           "$BT/zipalign" -c -p 4 "$apk"
           "$BT/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk" | tee certs.txt
           for v in 1 2 3; do grep -E "^Verified using v$v scheme .*: true$" certs.txt; done
-          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" certs.txt
+          actual=$(awk '/certificate SHA-256 digest:/ {print $NF}' certs.txt | sort -u)
+          [[ "$actual" == "$EXPECTED_CERT" ]] || { echo "::error::APK signer mismatch"; exit 1; }
           "$BT/aapt" dump badging "$apk" > badging.txt
           {
             grep -F "package: name='com.kooritea.fcmfix' versionCode='$((26111301 + GITHUB_RUN_NUMBER))'" badging.txt
