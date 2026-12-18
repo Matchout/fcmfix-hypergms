@@ -1,35 +1,25 @@
 # =============================================================
 # fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
-# 包名 com.kooritea.fcmfix；版本由 MODULE_VERSION_CODE /
-#       MODULE_VERSION_NAME 环境变量注入（workflow 自动生成）
-# 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
-#       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
-# 安装：卸载旧版 → 安装 → LSPosed 勾选 system /
-#       com.miui.powerkeeper / com.google.android.gms → 重启
-# 变更史 / 热区 / 快照记录：见同目录 build.index.md
-# =============================================================
+# r35 基线。作用域仅 system 和 com.miui.powerkeeper，覆盖升级前核对证书。
+# 长期签名：备份 signing-v1 分支的 signing.p12.gpg 和仓库 Secret FCMFIX_SIGNING_PASS。
+# GPG 使用原口令，PKCS12 密码为原口令 UTF-8 字节的 SHA-256 小写十六进制值（不带换行）。
+# 不要删除签名备份分支或更换口令。签名材料不可用时停止发布，绝不自动换钥。
 name: Build Merged FCMFix-HyperGMS
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, optimize/r35-stability]
   workflow_dispatch:
-    inputs:
-      upstream_ref:
-        description: 'fcmfix 上游分支/标签'
-        required: false
-        default: 'master'
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      KEYSTORE_PASS: mergedpass123
-      KEYSTORE_ALIAS: merged
-      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'master' }}
+      UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -43,15 +33,21 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
-          echo "SDK components installed (best effort); AGP will auto-download any missing pieces"
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Clone upstream fcmfix
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: kooritea/fcmfix
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: src
+          persist-credentials: false
+
+      - name: Verify upstream
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$UPSTREAM_REF" \
-            https://github.com/kooritea/fcmfix.git src
-          ls src/app/src/main/java/com/kooritea/fcmfix/
+          test "$(git -C src rev-parse HEAD)" = "$UPSTREAM_SHA"
+          echo "workflow=$GITHUB_SHA upstream=$UPSTREAM_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + 系统侧观测） ----------
       - name: Inject HyperGmsEntry source
@@ -687,8 +683,11 @@ jobs:
       - name: Patch version, rewrite layouts, inject status card, patch upstream
         run: |
           set -euo pipefail
-          export MODULE_VERSION_CODE="$(date +%y%m%d)01"
-          export MODULE_VERSION_NAME="$(date +%y%m%d)-r${{ github.run_number }}"
+          # r35 versionCode=26111301。按运行编号递增，重试沿用同一编号。
+          export MODULE_VERSION_CODE="$((26111301 + GITHUB_RUN_NUMBER))"
+          export MODULE_VERSION_NAME="$(date -u +%y%m%d)-r${GITHUB_RUN_NUMBER}"
+          echo "MODULE_VERSION_CODE=$MODULE_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "MODULE_VERSION_NAME=$MODULE_VERSION_NAME" >> "$GITHUB_ENV"
           echo "versionCode=$MODULE_VERSION_CODE versionName=$MODULE_VERSION_NAME"
           cat > patch.py <<'PY_EOF'
           import re, pathlib
@@ -731,6 +730,14 @@ jobs:
               <FrameLayout
                   android:layout_width="match_parent"
                   android:layout_height="match_parent">
+
+                  <Button
+                      android:id="@+id/retry_config"
+                      android:layout_gravity="center"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:visibility="gone"
+                      android:text="配置未就绪，点击重试" />
 
                   <ProgressBar
                       android:id="@+id/progress_bar"
@@ -827,6 +834,7 @@ jobs:
           # ---- 3) MainActivity：注入中文状态卡 + 系统侧观测显示 + 配置补丁 ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
+          assert t.count("package com.kooritea.fcmfix;") == 1
           t = t.replace("package com.kooritea.fcmfix;",
                         "package com.kooritea.fcmfix;\nimport android.provider.Settings;")
 
@@ -846,14 +854,34 @@ jobs:
                   }
               }
 
+              private String versionLabel;
+              private String hitDetails = "";
+
               private void initHyperGmsStatusView() {
-                  try {
-                      hypergmsStatus = findViewById(R.id.hypergms_status);
+                  hypergmsStatus = findViewById(R.id.hypergms_status);
+                  versionLabel = moduleVersion();
+                  hypergmsStatus.setOnClickListener(v -> {
                       refreshHyperGmsStatus();
-                      hypergmsHandler.postDelayed(statusRunnable, 2000);
-                  } catch (Throwable e) {
-                      Log.e("HyperGMS", "init status view failed: " + e);
-                  }
+                      new AlertDialog.Builder(this)
+                              .setTitle("最近保存的 Hook 统计")
+                              .setMessage(hitDetails)
+                              .setPositiveButton("关闭", null).show();
+                  });
+              }
+
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  hypergmsHandler.removeCallbacks(statusRunnable);
+                  statusRunnable.run();
+              }
+
+              @Override
+              protected void onStop() {
+                  active = false;
+                  hypergmsHandler.removeCallbacks(retryLoad);
+                  hypergmsHandler.removeCallbacks(statusRunnable);
+                  super.onStop();
               }
 
               private final Runnable statusRunnable = new Runnable() {
@@ -865,16 +893,17 @@ jobs:
               };
 
               private static final String[][] SYS_ORDER = {
-                      { "c2dmAllowlist", "C2DM临免放行" },
+                      { "c2dmAllowlist", "C2DM 广播观测" },
                       { "isAllowBroadcast", "广播放行" },
+                      { "aurRemoveBlock", "Aurogon 移除拦截" },
                       { "blacklistRemove", "冻结名单移除" },
                       { "deferGreeze", "广播不延迟" },
                       { "deferDomestic", "国产拦截绕过" },
                       { "whiteListInject", "进程白名单" },
                       { "triggerLimit", "GMS限流拦截" },
                       { "gmsNetStatus", "GMS网络限制" },
-                      { "unlockCngms", "国行标志移除" },
-                      { "useDataWhiteList", "流量白名单" },
+                      { "unlockCngms", "系统特性处理" },
+                      { "useDataWhiteList", "流量白名单检查" },
               };
               private static final String[][] PK_ORDER = {
                       { "netdAccept", "保活网链ACCEPT" },
@@ -882,104 +911,97 @@ jobs:
                       { "dozeWhiteList", "Doze白名单" },
               };
 
+              private JSONObject readSnapshot(String key) {
+                  try {
+                      String raw = Settings.Global.getString(getContentResolver(), key);
+                      return raw == null ? null : new JSONObject(raw);
+                  } catch (Exception ignored) {
+                      return null;
+                  }
+              }
+
+              private String registered(JSONObject data, int expected) {
+                  int n = data == null ? -1 : data.optInt("installed", -1);
+                  if (n < 0) return "暂无记录";
+                  if (n == expected) return n + "/" + expected + " ✓";
+                  return n + " 项（与 OS4 基线不同）";
+              }
+
+              private String age(JSONObject data, String key) {
+                  long ts = data == null ? 0 : data.optLong(key, 0);
+                  if (ts <= 0) return "暂无记录";
+                  long delta = System.currentTimeMillis() - ts;
+                  if (delta < 0) return "请检查系统时间";
+                  long seconds = delta / 1000;
+                  if (seconds < 90) return seconds + " 秒前";
+                  if (seconds < 3600) return seconds / 60 + " 分钟前";
+                  return seconds / 3600 + " 小时前";
+              }
+
               private void refreshHyperGmsStatus() {
-                  if (hypergmsStatus == null) return;
-                  String sys = null;
-                  String pk = null;
-                  try {
-                      sys = Settings.Global.getString(getContentResolver(), "hypergms_status_sys");
-                      pk = Settings.Global.getString(getContentResolver(), "hypergms_status_pk");
-                  } catch (Throwable ignored) {
-                  }
-                  StringBuilder sb = new StringBuilder();
-                  String ver = moduleVersion();
-                  if (ver != null && !ver.isEmpty()) {
-                      sb.append("fcmfix×HyperGMS v").append(ver).append("\\n");
-                  }
-                  boolean any = false;
-                  if (sys != null && !sys.isEmpty()) {
-                      try {
-                          JSONObject o = new JSONObject(sys);
-                          int inst = o.optInt("installed", -1);
-                          String mark = inst >= 9 ? "✓" : "⚠";
-                          sb.append("\\uD83D\\uDFE2 HyperGMS 澎湃保活：系统 ").append(inst == -1 ? "-" : inst).append("/12 ").append(mark);
-                          sb.append(" · 省电 ").append(pkStat(pk)).append("\\n");
-                          sb.append(formatHits(o.optJSONObject("hits"), SYS_ORDER, "系统命中"));
-                          long ts = o.optLong("ts", 0);
-                          if (ts > 0) {
-                              long age = (System.currentTimeMillis() - ts) / 1000;
-                              sb.append("\\n最近命中：").append(age < 90 ? age + " 秒前" : (age / 60) + " 分钟前");
-                          }
-                          long c2dm = o.optLong("c2dm", 0);
-                          if (c2dm > 0) {
-                              long age = (System.currentTimeMillis() - c2dm) / 1000;
-                              sb.append("\\nGMS 活跃：").append(age < 90 ? age + " 秒前" : (age / 60) + " 分钟前").append(" 有 FCM 推送");
-                              if (age > 30 * 60) sb.append("（长时间无推送）");
-                          } else {
-                              sb.append("\\nGMS 活跃：暂无推送观测");
-                          }
-                          any = true;
-                      } catch (Throwable ignored) {
-                      }
-                  }
-                  if (!any) {
-                      sb.append("\\uD83D\\uDFE0 HyperGMS: 等待 system_server 上报…\\n（确认 LSPosed 已勾选 system 作用域并重启）");
-                  }
-                  hypergmsStatus.setText(sb.toString());
+                  JSONObject sys = readSnapshot("hypergms_status_sys");
+                  JSONObject pk = readSnapshot("hypergms_status_pk");
+                  String summary = "FCMFix × HyperGMS  " + versionLabel + "    查看统计 ›"
+                          + "\\n注册快照    系统 " + registered(sys, 12) + "    省电 " + registered(pk, 3)
+                          + "\\n最近观测到 C2DM 广播    " + age(sys, "c2dm");
+                  if (!summary.contentEquals(hypergmsStatus.getText())) hypergmsStatus.setText(summary);
+                  hitDetails = formatHits(sys, SYS_ORDER, "系统")
+                          + "\\n" + formatHits(pk, PK_ORDER, "省电")
+                          + "\\n快照可能来自上次启动。计数为记录的命中次数，未记录的项显示为 0。"
+                          + "观测到广播不能证明临时豁免成功或通知已送达。";
               }
 
-              private String pkStat(String pk) {
-                  if (pk == null || pk.isEmpty()) return "-";
-                  try {
-                      JSONObject o = new JSONObject(pk);
-                      int inst = o.optInt("installed", -1);
-                      return (inst == -1 ? "-" : String.valueOf(inst)) + "/3 " + (inst >= 3 ? "✓" : "⚠");
-                  } catch (Throwable t) {
-                      return "-";
-                  }
-              }
-
-              private String formatHits(JSONObject hits, String[][] order, String label) {
-                  StringBuilder s = new StringBuilder();
-                  if (hits == null || hits.length() == 0) {
-                      s.append(label).append("：尚无命中\\n");
-                      return s.toString();
-                  }
-                  s.append(label).append("：");
-                  boolean first = true;
+              private String formatHits(JSONObject data, String[][] order, String label) {
+                  JSONObject hits = data == null ? null : data.optJSONObject("hits");
+                  if (hits == null) return label + " · 暂无统计快照\\n";
+                  StringBuilder sb = new StringBuilder(label).append(" · 最近命中 ").append(age(data, "ts")).append("\\n");
                   for (String[] pair : order) {
-                      int v = hits.optInt(pair[0], 0);
-                      if (v == 0) continue;
-                      if (!first) s.append(" · ");
-                      s.append(pair[1]).append(' ').append(v);
-                      first = false;
+                      sb.append(pair[1]).append("   ").append(hits.optInt(pair[0], 0)).append("\\n");
                   }
-                  if (first) s.append("尚无命中");
-                  s.append("\\n");
-                  return s.toString();
+                  return sb.toString();
+              }
+
+              private boolean active;
+              private XposedService loadedService;
+              private int attempts;
+              private final Runnable retryLoad = this::reloadConfigNow;
+
+              private boolean canEdit() {
+                  return active && configLoaded && loadedService != null
+                          && loadedService == xposedService && appListAdapter != null;
+              }
+
+              private void startConfigLoad() {
+                  if (!active || isDestroyed() || isFinishing()) return;
+                  attempts = 0;
+                  reloadConfigNow();
               }
 
               private void reloadConfigNow() {
+                  hypergmsHandler.removeCallbacks(retryLoad);
+                  if (!active || isDestroyed() || isFinishing()) return;
+                  RecyclerView list = findViewById(R.id.recycler_view);
+                  configLoaded = false;
+                  XposedService service = xposedService;
                   try {
-                      if (xposedService != null) {
-                          loadConfigFromRemotePreferences();
-                          rebuildListAdapter();
-                          invalidateOptionsMenu();
+                      if (service != null && loadConfigFromRemotePreferences() && service == xposedService) {
+                          AppListAdapter next = new AppListAdapter();
+                          list.setAdapter(next);
+                          appListAdapter = next;
+                          loadedService = service;
+                          configLoaded = true;
                       }
-                  } catch (Throwable ignored) {
+                  } catch (Exception e) {
+                      Log.e("FCMFix", "读取配置或创建应用列表失败", e);
+                      attempts = 30; // 避免反复扫描应用列表，交给用户重试。
                   }
-              }
-
-              private void rebuildListAdapter() {
-                  RecyclerView recyclerView = findViewById(R.id.recycler_view);
-                  if (recyclerView == null) return;
-                  try {
-                      appListAdapter = new AppListAdapter();
-                      recyclerView.setAdapter(appListAdapter);
-                      findViewById(R.id.progress_bar).setVisibility(View.GONE);
-                      recyclerView.setVisibility(View.VISIBLE);
-                  } catch (Throwable ignored) {
-                  }
+                  boolean ready = canEdit();
+                  boolean waiting = !ready && attempts++ < 30;
+                  list.setVisibility(ready ? View.VISIBLE : View.GONE);
+                  findViewById(R.id.progress_bar).setVisibility(waiting ? View.VISIBLE : View.GONE);
+                  findViewById(R.id.retry_config).setVisibility(!ready && !waiting ? View.VISIBLE : View.GONE);
+                  invalidateOptionsMenu();
+                  if (waiting) hypergmsHandler.postDelayed(retryLoad, 500);
               }
 
               @Override
@@ -990,60 +1012,140 @@ jobs:
           '''
           t = t[:idx] + status_block + t[idx:]
 
-          anchor2 = "setContentView(R.layout.activity_main);"
-          assert t.count(anchor2) == 1, "onCreate anchor not found"
-          idx = t.index(anchor2) + len(anchor2)
-          t = t[:idx] + "\n        initHyperGmsStatusView();\n        reloadConfigNow();" + t[idx:]
+          # 3b–3g：精确匹配单个修改点，避免缩进导致静默跳过。
+          def replace_once(old, new):
+              global t
+              if t.count(old) != 1:
+                  raise RuntimeError("MainActivity anchor changed: " + old[:90])
+              t = t.replace(old, new, 1)
 
-          # ---- 3b) updateConfig 前置默认值（修复 "No value for xxx"）----
-          assert t.count("private void updateConfig(){") == 1, "updateConfig anchor not found"
-          t = t.replace("private void updateConfig(){",
-                        "private void updateConfig(){\n        ensureDefaultConfigValues();")
+          def change_block(start, end, new):
+              if t.count(start) != 1 or t.count(end) != 1:
+                  raise RuntimeError("MainActivity block changed: " + start)
+              i = t.index(start)
+              replace_once(t[i:t.index(end, i)], new)
 
-          # ---- 3c) onResume：复用原 @Override 锚点 + 重载配置 ----
-          assert t.count("protected void onResume(){") == 0, "onResume already present"
-          t = t.replace("public boolean onCreateOptionsMenu (Menu menu){",
-                        "protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n    }\n\n    @Override\n    public boolean onCreateOptionsMenu (Menu menu){")
+          replace_once("private static XposedService xposedService;", "private static volatile XposedService xposedService;")
+          replace_once("setContentView(R.layout.activity_main);", '''setContentView(R.layout.activity_main);
+                  initHyperGmsStatusView();
+                  findViewById(R.id.retry_config).setOnClickListener(v -> startConfigLoad());''')
+          change_block("new Handler().postDelayed(() -> {", "}, 1000);", "")
+          replace_once("}, 1000);", "// onResume 负责启动有界重试。")
+          replace_once("public boolean onCreateOptionsMenu (Menu menu){", '''protected void onResume() {
+                  super.onResume();
+                  active = true;
+                  startConfigLoad();
+              }
 
-          # ---- 3d) onServiceBind 回调：绑定完成后重建 Adapter + 刷新菜单 ----
-          t = t.replace(
-              "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }",
-              "loadConfigFromRemotePreferences();\n            rebuildListAdapter();\n            invalidateOptionsMenu();")
+              @Override
+              public boolean onCreateOptionsMenu (Menu menu){''')
 
-          # ---- 3e) Patch I：配置加载置 configLoaded 旗标 ----
-          anchor3 = "this.config.put(\"noResponseNotification\", pref.getBoolean(\"noResponseNotification\", false));"
-          assert t.count(anchor3) == 1, "configLoaded anchor not found"
-          t = t.replace(anchor3, "        this.configLoaded = true;\n" + anchor3)
+          # 服务回调与界面状态都在主线程处理。晚绑定不依赖轮询是否已结束。
+          change_block("xposedService = service;", "public void onServiceDied", '''runOnUiThread(() -> {
+                                  xposedService = service;
+                                  if (loadedService != service || !configLoaded) startConfigLoad();
+                              });
+                          }
 
-          # ---- 3f) Patch I：updateConfig 写回 allowList 前恢复存量（正则容错缩进）----
-          pat4 = re.compile(r'(throw new IllegalStateException\("XposedService 未连接，无法写入远程配置"\);\s*\n(\s*)\})')
-          def repl4(m):
-              ind = m.group(2)
-              return m.group(1) + '\n' + \
-                  ind + 'if (this.allowList.isEmpty() && !this.configLoaded) {\n' + \
-                  ind + '    java.util.Set<String> remote = pref.getStringSet("allowList", null);\n' + \
-                  ind + '    if (remote != null) this.allowList.addAll(remote);\n' + \
-                  ind + '}\n' + \
-                  ind + 'this.configLoaded = true;'
-          t, n = pat4.subn(repl4, t, count=1)
-          assert n == 1, "updateConfig allowList restore anchor not found"
+                          @Override
+                          ''')
+          replace_once('''if (xposedService == service) {
+                                  xposedService = null;
+                              }''', '''runOnUiThread(() -> {
+                                  if (xposedService == service) {
+                                      xposedService = null;
+                                      configLoaded = false;
+                                      startConfigLoad();
+                                  }
+                              });''')
 
-          # ---- 3g) onCreate 的 1s 建列表改为等待 XposedService（修复首次打开勾选空）----
-          pat5 = re.compile(r'new Handler\(\)\.postDelayed\(\(\) -> \{\s*\n\s*appListAdapter = new AppListAdapter\(\);\s*\n\s*recyclerView\.setAdapter\(appListAdapter\);\s*\n\s*findViewById\(R\.id\.progress_bar\)\.setVisibility\(View\.GONE\);\s*\n\s*recyclerView\.setVisibility\(View\.VISIBLE\);\s*\n\s*\}, 1000\);')
-          def repl5(m):
-              return (
-                  "new Handler().postDelayed(new Runnable() {\n"
-                  "            int tries = 0;\n"
-                  "            @Override public void run() {\n"
-                  "                if (xposedService != null || ++tries > 30) {\n"
-                  "                    reloadConfigNow();\n"
-                  "                } else {\n"
-                  "                    new Handler().postDelayed(this, 500);\n"
-                  "                }\n"
-                  "            }\n"
-                  "        }, 100);")
-          t, n = pat5.subn(repl5, t, count=1)
-          assert n == 1, "onCreate 1s adapter anchor not found"
+          # 完整读取后再发布快照。保留 Patch I 的空名单保护，禁止未加载时写入。
+          change_block("private void loadConfigFromRemotePreferences()", "private class AppInfo", '''private boolean loadConfigFromRemotePreferences() throws JSONException {
+                  ensureDefaultConfigValues();
+                  SharedPreferences pref = getRemotePreferencesOrNull();
+                  if (pref == null) return false;
+                  Set<String> next = new HashSet<>(pref.getStringSet("allowList", new HashSet<>()));
+                  JSONObject snapshot = new JSONObject();
+                  snapshot.put("allowList", new JSONArray(next));
+                  snapshot.put("disableAutoCleanNotification", pref.getBoolean("disableAutoCleanNotification", false));
+                  snapshot.put("includeIceBoxDisableApp", pref.getBoolean("includeIceBoxDisableApp", false));
+                  snapshot.put("noResponseNotification", pref.getBoolean("noResponseNotification", false));
+                  allowList = next;
+                  config = snapshot;
+                  return true;
+              }
+
+              ''')
+
+          # 保存时只修改候选副本。失败保留上次确认的界面和配置，允许主动清空最后一项。
+          change_block("private void addAppInAllowList(", "boolean saved = pref.edit()", '''private boolean saveConfig(Set<String> selected, String toggle) {
+                  if (!canEdit()) return false;
+                  ensureDefaultConfigValues();
+                  try {
+                      SharedPreferences pref = getRemotePreferencesOrNull();
+                      if (pref == null) throw new IllegalStateException("配置服务未连接");
+                      JSONObject next = new JSONObject(config.toString());
+                      if (toggle != null) next.put(toggle, !next.getBoolean(toggle));
+                      next.put("allowList", new JSONArray(selected));
+                      ''')
+          replace_once('.putStringSet("allowList", new HashSet<>(this.allowList))',
+                       '.putStringSet("allowList", new HashSet<>(selected))')
+          for key in ("disableAutoCleanNotification", "includeIceBoxDisableApp", "noResponseNotification"):
+              replace_once('.putBoolean("' + key + '", this.config.getBoolean("' + key + '"))',
+                           '.putBoolean("' + key + '", next.getBoolean("' + key + '"))')
+          change_block('this.sendBroadcast(new Intent("com.kooritea.fcmfix.update.config"));', 'protected void onResume()', '''config = next;
+                      allowList = selected;
+                  } catch (Exception e) {
+                      Log.e("FCMFix", "保存失败", e);
+                      new AlertDialog.Builder(this).setTitle("保存失败，已保留原设置")
+                              .setMessage(e.getMessage()).setPositiveButton("关闭", null).show();
+                      return false;
+                  }
+                  try {
+                      sendBroadcast(new Intent("com.kooritea.fcmfix.update.config"));
+                  } catch (RuntimeException e) {
+                      Log.e("FCMFix", "配置已保存，刷新通知发送失败", e);
+                      android.widget.Toast.makeText(this, "配置已保存，通知模块刷新失败", android.widget.Toast.LENGTH_LONG).show();
+                  }
+                  for (AppInfo app : appListAdapter.mAppList) app.isAllow = selected.contains(app.packageName);
+                  appListAdapter.notifyDataSetChanged();
+                  invalidateOptionsMenu();
+                  return true;
+              }
+
+              @Override
+              ''')
+          change_block("AppInfo appInfo = mAppList.get(position);\n                if(appInfo.isAllow){", "return holder;", '''if (!canEdit() || position == RecyclerView.NO_POSITION || appListAdapter != this) return;
+                          AppInfo appInfo = mAppList.get(position);
+                          Set<String> selected = new HashSet<>(allowList);
+                          if (!selected.remove(appInfo.packageName)) selected.add(appInfo.packageName);
+                          saveConfig(selected, null);
+                      });
+                      ''')
+          replace_once("MenuItem item = menu.getItem(i);", '''MenuItem item = menu.getItem(i);
+                      if (item.isCheckable() || "全选包含 FCM 的应用".equals(item.getTitle())) {
+                          item.setEnabled(canEdit());
+                      }''')
+          change_block("for(AppInfo appInfo : appListAdapter.mAppList){", 'if("打开FCM Diagnostics".equals(item.getTitle()))', '''if (!canEdit()) return true;
+                              Set<String> selected = new HashSet<>(allowList);
+                              for (AppInfo app : appListAdapter.mAppList) {
+                                  if (app.includeFcm) selected.add(app.packageName);
+                              }
+                              if (!selected.equals(allowList)) saveConfig(selected, null);
+                              return true;
+                          });
+                      }
+                      ''')
+          for key in ("disableAutoCleanNotification", "includeIceBoxDisableApp", "noResponseNotification"):
+              replace_once('''try {
+                          this.config.put("''' + key + '''", !menuItem.isChecked());
+                          this.updateConfig();
+                      } catch (JSONException e) {
+                          Log.e("onOptionsItemSelected",e.toString());
+                      }''', 'saveConfig(new HashSet<>(allowList), "' + key + '");')
+          assert t.count("boolean saved = pref.edit()") == 1
+          assert t.count("configLoaded = true;") == 1
+          assert "this.updateConfig();" not in t
 
           p.write_text(t)
           print("patched MainActivity.java")
@@ -1141,6 +1243,22 @@ jobs:
           echo "--- module.prop ---";    cat "$XD/module.prop"
           echo "--- scope.list ---";     cat "$XD/scope.list"
 
+      # 只允许有意审查过的核心变更更新下列基线。
+      - name: Check protected r35 files
+        working-directory: src
+        run: |
+          set -euo pipefail
+          sha256sum -c <<'HASHES'
+          bf50a5be94d5e99cb9ce54030cbcdd275378080fc39ad082b0141c2b18e281f8  app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java
+          9c268635e0e5ee499bf780e353d85a17860838064b55a770e4e6117173f6a488  app/src/main/java/com/kooritea/fcmfix/xposed/AutoStartFix.java
+          0e52da74c55892a3cbf3aaa31b613c8cfedd46bd2189753fb069f7479e83bb76  app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java
+          414bf27f08352327800fd1f0c0ae1f2997d2f5d13fa3b68f05fa675a86255c37  app/src/main/java/com/kooritea/fcmfix/xposed/ReconnectManagerFix.java
+          a3dd6f426520cd78a6cebd123c7f59282ffd2eef0d05e6338c996fa0fca37011  app/src/main/res/layout/app_item.xml
+          f48aad9123a6c67b3d70eb7f48437817e3853d5b3e252dffa89bcb6cdb0bd26e  app/src/main/resources/META-INF/xposed/java_init.list
+          45b52930f2a260211bb18328ad8884bf3e711896f744d67372db27f447214c23  app/src/main/resources/META-INF/xposed/module.prop
+          2771aa2df6dabd7ac25ed032e782700e8b2475aa28cecb6e91147ec8138f8c76  app/src/main/resources/META-INF/xposed/scope.list
+          HASHES
+
       # ---------- 用 fcmfix 自带构建栈编译 ----------
       - name: Build with upstream gradle wrapper
         run: |
@@ -1150,61 +1268,92 @@ jobs:
           cd ..
           ls -l src/app/build/outputs/apk/release/
 
-      # ---------- keystore（缓存保证覆盖升级签名一致） ----------
-      - name: Load keystore cache
-        id: cache-keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.hypergms
-          key: hypergms-merge-keystore-v1
-
-      - name: Prepare keystore
+      - name: Verify unsigned APK and module metadata
         run: |
           set -euo pipefail
-          KEYSTORE_DIR="$HOME/.hypergms"
-          mkdir -p "$KEYSTORE_DIR"
-          if [ ! -f "$KEYSTORE_DIR/merged.jks" ]; then
-            keytool -genkeypair -v -keystore "$KEYSTORE_DIR/merged.jks" \
-              -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
-              -dname "CN=merged-hypergms,C=CN" >/dev/null 2>&1
-          fi
+          apk=src/app/build/outputs/apk/release/app-release-unsigned.apk
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt" dump badging "$apk" > badging.txt
+          grep -F "package: name='com.kooritea.fcmfix' versionCode='$MODULE_VERSION_CODE' versionName='$MODULE_VERSION_NAME'" badging.txt
+          for file in java_init.list module.prop scope.list; do
+            entry="META-INF/xposed/$file"
+            unzip -p "$apk" "$entry" | cmp - "src/app/src/main/resources/$entry"
+          done
+          sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
 
-      # ---------- 对齐 + 签名（V1+V2+V3） ----------
-      - name: Align and sign
-        run: |
-          set -euo pipefail
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-
-          "$BT/zipalign" -f -p 4 \
-            src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
-
-          "$BT/apksigner" sign \
-            --ks "$HOME/.hypergms/merged.jks" --ks-pass "pass:$KEYSTORE_PASS" \
-            --ks-key-alias "$KEYSTORE_ALIAS" \
-            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-            --out fcmfix_hypergms_merged.apk merged-aligned.apk
-
-      # ---------- 验证产物 ----------
-      - name: Verify merged APK
-        run: |
-          set -euo pipefail
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          echo "--- package / version ---"
-          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|application-label:|versionCode|versionName" | head -5
-          echo "--- certs ---"
-          "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
-          echo "--- java_init.list in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
-          echo "--- module.prop in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/module.prop
-          echo "--- scope.list in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/scope.list
-          ls -l fcmfix_hypergms_merged.apk
-
-      - name: Upload artifact
+      - name: Pass unsigned APK to isolated signing job
         uses: actions/upload-artifact@v4
         with:
-          name: fcmfix-hypergms-merged
-          path: fcmfix_hypergms_merged.apk
+          name: unsigned-input-${{ github.run_id }}
+          path: src/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/optimize/r35-stability'
+    runs-on: ubuntu-latest
+    env:
+      SIGNING_COMMIT: 7c73bbd3f0cb949d55dd8008a80c3b87b111539b
+      EXPECTED_CERT: 485d1f5a3ce9a6740427fd6502b59cef372cb9584e07cfd1854b4712978d00e2
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-input-${{ github.run_id }}
+          path: input
+      - name: Fetch pinned encrypted keystore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --jq '.content' \
+            "repos/$GITHUB_REPOSITORY/contents/signing.p12.gpg?ref=$SIGNING_COMMIT" | base64 --decode > "$RUNNER_TEMP/signing.p12.gpg"
+          test "$(git hash-object "$RUNNER_TEMP/signing.p12.gpg")" = "d754106f36be44c70ed130706552fb78eca97c5d"
+          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "BT=$bt" >> "$GITHUB_ENV"
+          "$bt/zipalign" -f -p 4 input/app-release-unsigned.apk aligned.apk
+      - name: Sign only with the pinned v1 identity
+        env:
+          SIGN_PASS: ${{ secrets.FCMFIX_SIGNING_PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SIGN_PASS" || { echo "::error::FCMFIX_SIGNING_PASS is missing"; exit 1; }
+          tmp="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          export GNUPGHOME="$tmp/gnupg"
+          mkdir "$GNUPGHOME"
+          ks="$tmp/signing.p12"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 -o "$ks" \
+            --decrypt "$RUNNER_TEMP/signing.p12.gpg" <<< "$SIGN_PASS"
+          export STORE_PASS="$(printf '%s' "$SIGN_PASS" | sha256sum | cut -d' ' -f1)"
+          unset SIGN_PASS
+          cert=$(keytool -exportcert -keystore "$ks" -alias merged -storepass:env STORE_PASS | sha256sum | cut -d' ' -f1)
+          [[ "$cert" == "$EXPECTED_CERT" ]] || { echo "::error::Unexpected certificate"; exit 1; }
+          "$BT/apksigner" sign --ks "$ks" --ks-pass env:STORE_PASS --key-pass env:STORE_PASS \
+            --ks-key-alias merged --v1-signing-enabled true --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled false \
+            --out "FCMFix-HyperGMS-r${GITHUB_RUN_NUMBER}.apk" aligned.apk
+
+      - name: Verify APK signature, identity and version
+        run: |
+          set -euo pipefail
+          apk="FCMFix-HyperGMS-r${GITHUB_RUN_NUMBER}.apk"
+          "$BT/zipalign" -c -p 4 "$apk"
+          "$BT/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk" | tee certs.txt
+          for v in 1 2 3; do grep -E "^Verified using v$v scheme .*: true$" certs.txt; done
+          actual=$(awk '/certificate SHA-256 digest:/ {print $NF}' certs.txt | sort -u)
+          [[ "$actual" == "$EXPECTED_CERT" ]] || { echo "::error::APK signer mismatch"; exit 1; }
+          "$BT/aapt" dump badging "$apk" > badging.txt
+          {
+            grep -F "package: name='com.kooritea.fcmfix' versionCode='$((26111301 + GITHUB_RUN_NUMBER))'" badging.txt
+            echo "Signing certificate SHA-256: $EXPECTED_CERT"
+            sha256sum "$apk"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FCMFix-HyperGMS-r${{ github.run_number }}-signed
+          path: FCMFix-HyperGMS-r${{ github.run_number }}.apk
           if-no-files-found: error
