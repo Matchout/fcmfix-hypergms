@@ -31,6 +31,16 @@
 
 本模块运行在系统进程，部分策略影响范围超出应用白名单。系统升级前请保留可用的恢复方式。没有对所有 ROM、深度休眠或网络条件作出送达保证。
 
+## 源码导航
+
+| 目录 | 内容 |
+| --- | --- |
+| [module](module/) | 入口模板、[系统 Hook](module/system/)、[省电策略](module/powerkeeper/)、[统计](module/status/)与状态卡 |
+| [patches](patches/) | 上游补丁和 Java 组装，执行顺序见 [patch.py](patches/patch.py) |
+| [resources](resources/layout/) | 页面和应用列表布局 |
+| [scripts](scripts/) · [baselines](baselines/) · [tests](tests/) | 注册、回退、源码摘要和自动化测试 |
+| [docs](docs/) · [releases](releases/) | 维护文档、发布说明和稳定版清单 |
+
 ## 维护入口
 
 - [源码结构](docs/ARCHITECTURE.md) · [Hook 档案与历史取舍](docs/HOOKS.md) · [真机测试](docs/TESTING.md)

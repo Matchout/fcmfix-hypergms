@@ -1,0 +1,10 @@
+16baaabc6d2eaac7fe40e9f1bfafbd7413fa3a9e9759c29fb91a25abe1cf403f  app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java
+b89b4be109bd3426568bb5f4cab6d24851ef71225d8dbd89511730af8473623f  app/src/main/java/com/kooritea/fcmfix/xposed/AutoStartFix.java
+0e52da74c55892a3cbf3aaa31b613c8cfedd46bd2189753fb069f7479e83bb76  app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java
+414bf27f08352327800fd1f0c0ae1f2997d2f5d13fa3b68f05fa675a86255c37  app/src/main/java/com/kooritea/fcmfix/xposed/ReconnectManagerFix.java
+a3dd6f426520cd78a6cebd123c7f59282ffd2eef0d05e6338c996fa0fca37011  app/src/main/res/layout/app_item.xml
+f48aad9123a6c67b3d70eb7f48437817e3853d5b3e252dffa89bcb6cdb0bd26e  app/src/main/resources/META-INF/xposed/java_init.list
+45b52930f2a260211bb18328ad8884bf3e711896f744d67372db27f447214c23  app/src/main/resources/META-INF/xposed/module.prop
+2771aa2df6dabd7ac25ed032e782700e8b2475aa28cecb6e91147ec8138f8c76  app/src/main/resources/META-INF/xposed/scope.list
+1d93c78a7f2c4e67cf093954a9436321620b29833f9038a87a1cd2bec50ab32e  app/src/main/java/com/kooritea/fcmfix/xposed/XposedModule.java
+2a9400cb175b445e22d6523a286d414a2a04df0824cfeb2c8a52d3c867394de8  app/src/main/java/com/kooritea/fcmfix/libxposed/XposedHelpers.java

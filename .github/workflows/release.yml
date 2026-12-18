@@ -45,7 +45,7 @@ jobs:
           grep -Fx "      UPSTREAM_SHA: $up" .github/workflows/main.yml
           # The tag may add documentation, but must use the same build inputs.
           git diff --exit-code --no-ext-diff --quiet "$sha" "$GITHUB_SHA" -- \
-            .github/workflows/main.yml module/ patches/ resources/ scripts/
+            .github/workflows/main.yml module/ patches/ resources/ scripts/ baselines/
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > run.json
           jq -e --arg sha "$sha" --argjson n "$n" '
             .head_branch == "main" and .head_sha == $sha and .run_number == $n
@@ -80,7 +80,7 @@ jobs:
           [[ "$version" == *"-r$N" ]]
           for f in java_init.list module.prop scope.list; do
             entry="META-INF/xposed/$f"
-            expected=$(awk -v file="app/src/main/resources/$entry" '$2==file {print $1}' recipe.yml)
+            expected=$(awk -v file="app/src/main/resources/$entry" '$2==file {print $1}' baselines/r47.sha256)
             [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
             unzip -p "$apk" "$entry" | sha256sum | grep -F "$expected"
           done

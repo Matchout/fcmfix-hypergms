@@ -4,17 +4,27 @@ v1.1.0 保留发布时的单文件构建记录。此后的 main 将可直接审�
 
 | 要维护的内容 | 入口 |
 | --- | --- |
-| system 和 PowerKeeper 入口、观测与调度 | [HyperGmsEntry.java](../module/HyperGmsEntry.java) |
+| 入口模板、初始化、字段、方法组顺序 | [HyperGmsEntry.java](../module/HyperGmsEntry.java) |
+| 广播、冻结与调度 | [Greeze](../module/system/Greeze.java.inc)、[AMS](../module/system/AmsBroadcast.java.inc)、[Aurogon 和 DomesticPolicy](../module/system/BroadcastPolicy.java.inc) |
+| 进程名单、系统特性 | [ProcessLists](../module/system/ProcessLists.java.inc)、[SystemConfig](../module/system/SystemConfig.java.inc) |
+| 省电策略与命中统计 | [PowerKeeper](../module/powerkeeper/PowerKeeper.java.inc)、[Statistics](../module/status/Statistics.java.inc) |
 | 注入 MainActivity 的状态卡和配置辅助方法 | [MainActivityStatus.java.inc](../module/MainActivityStatus.java.inc) |
 | 页面与列表项 | [activity_main.xml](../resources/layout/activity_main.xml)、[app_item.xml](../resources/layout/app_item.xml) |
-| 版本、配置、上游 Hook 的文本补丁 | [patch.py](../patches/patch.py) |
+| 补丁顺序与入口组装 | [patch.py](../patches/patch.py)、[entry.py](../patches/entry.py) |
+| 版本、布局和配置页面 | [version.py](../patches/version.py)、[layouts.py](../patches/layouts.py)、[activity.py](../patches/activity.py) |
+| 上游兼容、自启与解冻、日志与反射 | [compatibility.py](../patches/compatibility.py)、[autostart.py](../patches/autostart.py)、[xposed.py](../patches/xposed.py) |
+| 入口注册和关键文件摘要 | [register_xposed.sh](../scripts/register_xposed.sh)、[r47.sha256](../baselines/r47.sha256) |
 | 版本编号、元数据、校验、编译与签名 | [main.yml](../.github/workflows/main.yml) |
 | 普通构建和回退共用的全树校验 | [verify_sources.py](../scripts/verify_sources.py) |
 | 固定历史基线 | [rollback-r46.py](../scripts/rollback-r46.py)，沿用旧文件名，支持 r46 和 r47 |
 
 ## 构建边界
 
-Actions 将锁定的上游检出到 src，当前提交检出到 maintenance。在工作区根目录复制 Java 入口并执行补丁脚本，脚本相对自身定位模板。保留片段的缩进、转义、首尾换行和补丁顺序。然后注册入口，处理作用域并核验生成结果。回退时跳过正常注入，按固定提交重放旧配方，两条路径使用同一套后续编译与签名流程。
+Actions 将锁定的上游检出到 src，当前提交检出到 maintenance。补丁按 HyperGmsEntry.java 中的 `// @include` 顺序插入方法片段，生成单一 Java 类。片段仅在构建时读取。不得将模板直接当成完整 Java 源码编译。保留片段的缩进、转义、首尾换行和补丁顺序。然后注册入口，处理作用域并核验生成结果。回退时跳过正常注入，按固定提交重放旧配方，两条路径使用同一套后续编译与签名流程。
+
+## 快速检查
+
+在仓库根目录执行 `python3 -B -m unittest discover -s tests -v`，无需 Android SDK。测试验证入口摘要以及缺失、越界和重复引用的处理。完整构建还会验证应用源码树，发布流程从同一份摘要清单读取 Xposed 元数据的预期值。
 
 ## 如何判断结构改动是否等价
 
@@ -25,7 +35,7 @@ Actions 将锁定的上游检出到 src，当前提交检出到 maintenance。�
    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
    ```
 
-3. 后续功能修改如需更新摘要，先审查生成结果的具体差异并记录原因。发布时要求构建提交与发布提交的工作流 main.yml、module、patches、resources、scripts 一致。
+3. 后续功能修改如需更新摘要，先审查生成结果的具体差异并记录原因。发布时要求构建提交与发布提交的工作流 main.yml、module、patches、resources、scripts、baselines 一致。
 4. 不同构建编号会改变 APK 清单与签名文件。单独核对版本、证书和作用域，再比较解压后的 DEX、资源与其他内容。真机验证见[测试清单](TESTING.md)。
 
 ## 第一次拆分的核验记录
