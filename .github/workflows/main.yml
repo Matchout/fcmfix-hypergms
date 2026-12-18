@@ -1,7 +1,7 @@
 # =============================================================
 # fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
 # r35 基线。作用域仅 system 和 com.miui.powerkeeper，覆盖升级前核对证书。
-# 开发分支只接受 r35 证书。正式签名需要原 merged.jks 对应的
+# 开发分支在 GitHub Runner 上生成独立测试签名。正式签名需要原 merged.jks 对应的
 # KEYSTORE_B64 和 KEYSTORE_PASS 两个仓库 Secrets，禁止自动生成替换密钥。
 name: Build Merged FCMFix-HyperGMS
 
@@ -1281,47 +1281,40 @@ jobs:
           done
           sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
 
-      # v008 兼容构建：仅尝试读取旧缓存，不会新建或上传任何签名密钥。
-      - name: Restore legacy signing cache read-only
-        if: github.ref == 'refs/heads/optimize/r35-stability'
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.hypergms
-          key: hypergms-merge-keystore-v1
-
-      - name: Prepare v008 APK
+      # 开发版由 GitHub Runner 独立签名，仅上传 APK，私钥随本次任务销毁。
+      - name: Sign and verify standalone test APK on GitHub
         if: github.ref == 'refs/heads/optimize/r35-stability'
         run: |
           set -euo pipefail
+          umask 077
           bt="$ANDROID_HOME/build-tools/36.0.0"
-          apk="FCMFix-HyperGMS-v008-r${GITHUB_RUN_NUMBER}"
-          "$bt/zipalign" -f -p 4 src/app/build/outputs/apk/release/app-release-unsigned.apk "$apk-unsigned.apk"
-          ks="$HOME/.hypergms/merged.jks"
-          if [[ ! -f "$ks" ]]; then
-            echo "::warning::Legacy signing cache unavailable. Local signing required."
-            exit 0
-          fi
-          # Only read the historical public workflow from the fixed r35 commit.
-          export KEYSTORE_PASS="$(curl -fsSL https://raw.githubusercontent.com/Matchout/fcmfix-hypergms/7dc51563c6d48a1355ec5f6a96d9dc9c234f9916/.github/workflows/main.yml | awk '/^      KEYSTORE_PASS:/ {print $2}')"
-          cert=$(keytool -exportcert -keystore "$ks" -alias merged -storepass:env KEYSTORE_PASS | sha256sum | cut -d' ' -f1)
-          if [[ "$cert" != "$EXPECTED_CERT" ]]; then
-            echo "::warning::Legacy certificate mismatch. Local signing required."
-            exit 0
-          fi
-          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
-            --ks-key-alias merged --v1-signing-enabled true --v2-signing-enabled true \
-            --v3-signing-enabled true --out "$apk.apk" "$apk-unsigned.apk"
-          "$bt/apksigner" verify --verbose --print-certs "$apk.apk" > certs.txt
-          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" certs.txt
-          rm "$apk-unsigned.apk"
-          sha256sum "$apk.apk" >> "$GITHUB_STEP_SUMMARY"
+          apk="FCMFix-HyperGMS-v008-r${GITHUB_RUN_NUMBER}-test.apk"
+          tmp="$(mktemp -d "$RUNNER_TEMP/fcmfix.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          export TEST_PASS="$(openssl rand -hex 32)"
+          keytool -genkeypair -keystore "$tmp/test.p12" -storetype PKCS12 \
+            -alias test -keyalg RSA -keysize 3072 -validity 10000 \
+            -storepass:env TEST_PASS -dname "CN=FCMFix HyperGMS GitHub Test Build"
+          "$bt/zipalign" -f -p 4 src/app/build/outputs/apk/release/app-release-unsigned.apk "$tmp/aligned.apk"
+          "$bt/apksigner" sign --ks "$tmp/test.p12" --ks-pass env:TEST_PASS --key-pass env:TEST_PASS \
+            --ks-key-alias test --v1-signing-enabled true --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled false --out "$apk" "$tmp/aligned.apk"
+          unset TEST_PASS
+          "$bt/zipalign" -c -p 4 "$apk"
+          "$bt/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk" | tee "$tmp/certs.txt"
+          for v in 1 2 3; do grep -E "^Verified using v$v scheme .*: true$" "$tmp/certs.txt"; done
+          {
+            echo "Independent test signature. Cannot update r35 or other test runs in place."
+            sha256sum "$apk"
+            grep -F "Signer #1 certificate SHA-256 digest:" "$tmp/certs.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload v008 APK
+      - name: Upload signed GitHub test APK
         if: github.ref == 'refs/heads/optimize/r35-stability'
         uses: actions/upload-artifact@v4
         with:
-          name: fcmfix-v008
-          path: FCMFix-HyperGMS-*.apk
+          name: FCMFix-HyperGMS-v008-r${{ github.run_number }}-test
+          path: FCMFix-HyperGMS-*-test.apk
           if-no-files-found: error
 
       - name: Sign release with original key only
