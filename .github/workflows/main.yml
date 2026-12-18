@@ -1,35 +1,25 @@
 # =============================================================
 # fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
-# 包名 com.kooritea.fcmfix；版本由 MODULE_VERSION_CODE /
-#       MODULE_VERSION_NAME 环境变量注入（workflow 自动生成）
-# 构建：clone kooritea/fcmfix → 注入 HyperGmsEntry → patch.py →
-#       fcmfix 构建栈（AGP 8.13/Gradle 8.13）→ zipalign+apksigner V1V2V3
-# 安装：卸载旧版 → 安装 → LSPosed 勾选 system /
-#       com.miui.powerkeeper / com.google.android.gms → 重启
-# 变更史 / 热区 / 快照记录：见同目录 build.index.md
-# =============================================================
+# r35 基线。作用域仅 system 和 com.miui.powerkeeper，覆盖升级前核对证书。
+# 开发分支只验证 unsigned APK。正式签名需要原 merged.jks 对应的
+# KEYSTORE_B64 和 KEYSTORE_PASS 两个仓库 Secrets，禁止自动生成替换密钥。
 name: Build Merged FCMFix-HyperGMS
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, optimize/r35-stability]
   workflow_dispatch:
-    inputs:
-      upstream_ref:
-        description: 'fcmfix 上游分支/标签'
-        required: false
-        default: 'master'
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      KEYSTORE_PASS: mergedpass123
-      KEYSTORE_ALIAS: merged
-      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'master' }}
+      UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
+      EXPECTED_CERT: 7a54793c2da952aa7676a3405a4f980123ed1845901c7736ad28d66c87cd6d76
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -43,15 +33,21 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
-          echo "SDK components installed (best effort); AGP will auto-download any missing pieces"
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Clone upstream fcmfix
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: kooritea/fcmfix
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: src
+          persist-credentials: false
+
+      - name: Verify upstream
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$UPSTREAM_REF" \
-            https://github.com/kooritea/fcmfix.git src
-          ls src/app/src/main/java/com/kooritea/fcmfix/
+          test "$(git -C src rev-parse HEAD)" = "$UPSTREAM_SHA"
+          echo "workflow=$GITHUB_SHA upstream=$UPSTREAM_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + 系统侧观测） ----------
       - name: Inject HyperGmsEntry source
@@ -687,8 +683,11 @@ jobs:
       - name: Patch version, rewrite layouts, inject status card, patch upstream
         run: |
           set -euo pipefail
-          export MODULE_VERSION_CODE="$(date +%y%m%d)01"
-          export MODULE_VERSION_NAME="$(date +%y%m%d)-r${{ github.run_number }}"
+          # r35 versionCode=26111301。按运行编号递增，重试沿用同一编号。
+          export MODULE_VERSION_CODE="$((26111301 + GITHUB_RUN_NUMBER))"
+          export MODULE_VERSION_NAME="$(date -u +%y%m%d)-r${GITHUB_RUN_NUMBER}"
+          echo "MODULE_VERSION_CODE=$MODULE_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "MODULE_VERSION_NAME=$MODULE_VERSION_NAME" >> "$GITHUB_ENV"
           echo "versionCode=$MODULE_VERSION_CODE versionName=$MODULE_VERSION_NAME"
           cat > patch.py <<'PY_EOF'
           import re, pathlib
@@ -827,6 +826,7 @@ jobs:
           # ---- 3) MainActivity：注入中文状态卡 + 系统侧观测显示 + 配置补丁 ----
           p = root / "app/src/main/java/com/kooritea/fcmfix/MainActivity.java"
           t = p.read_text()
+          assert t.count("package com.kooritea.fcmfix;") == 1
           t = t.replace("package com.kooritea.fcmfix;",
                         "package com.kooritea.fcmfix;\nimport android.provider.Settings;")
 
@@ -1002,13 +1002,12 @@ jobs:
 
           # ---- 3c) onResume：复用原 @Override 锚点 + 重载配置 ----
           assert t.count("protected void onResume(){") == 0, "onResume already present"
+          assert t.count("public boolean onCreateOptionsMenu (Menu menu){") == 1
           t = t.replace("public boolean onCreateOptionsMenu (Menu menu){",
                         "protected void onResume(){\n        super.onResume();\n        reloadConfigNow();\n    }\n\n    @Override\n    public boolean onCreateOptionsMenu (Menu menu){")
 
-          # ---- 3d) onServiceBind 回调：绑定完成后重建 Adapter + 刷新菜单 ----
-          t = t.replace(
-              "loadConfigFromRemotePreferences();\n            if (appListAdapter != null) {\n                appListAdapter.notifyDataSetChanged();\n            }",
-              "loadConfigFromRemotePreferences();\n            rebuildListAdapter();\n            invalidateOptionsMenu();")
+          # 3d 在 r35 实际未命中。基线构建保持回调原样。
+          assert t.count("public void onServiceBind(") == 1
 
           # ---- 3e) Patch I：配置加载置 configLoaded 旗标 ----
           anchor3 = "this.config.put(\"noResponseNotification\", pref.getBoolean(\"noResponseNotification\", false));"
@@ -1141,6 +1140,22 @@ jobs:
           echo "--- module.prop ---";    cat "$XD/module.prop"
           echo "--- scope.list ---";     cat "$XD/scope.list"
 
+      # 只允许有意审查过的核心变更更新下列基线。
+      - name: Check protected r35 files
+        working-directory: src
+        run: |
+          set -euo pipefail
+          sha256sum -c <<'HASHES'
+          bf50a5be94d5e99cb9ce54030cbcdd275378080fc39ad082b0141c2b18e281f8  app/src/main/java/com/kooritea/fcmfix/hypergms/HyperGmsEntry.java
+          9c268635e0e5ee499bf780e353d85a17860838064b55a770e4e6117173f6a488  app/src/main/java/com/kooritea/fcmfix/xposed/AutoStartFix.java
+          0e52da74c55892a3cbf3aaa31b613c8cfedd46bd2189753fb069f7479e83bb76  app/src/main/java/com/kooritea/fcmfix/xposed/PowerkeeperFix.java
+          414bf27f08352327800fd1f0c0ae1f2997d2f5d13fa3b68f05fa675a86255c37  app/src/main/java/com/kooritea/fcmfix/xposed/ReconnectManagerFix.java
+          a3dd6f426520cd78a6cebd123c7f59282ffd2eef0d05e6338c996fa0fca37011  app/src/main/res/layout/app_item.xml
+          f48aad9123a6c67b3d70eb7f48437817e3853d5b3e252dffa89bcb6cdb0bd26e  app/src/main/resources/META-INF/xposed/java_init.list
+          45b52930f2a260211bb18328ad8884bf3e711896f744d67372db27f447214c23  app/src/main/resources/META-INF/xposed/module.prop
+          2771aa2df6dabd7ac25ed032e782700e8b2475aa28cecb6e91147ec8138f8c76  app/src/main/resources/META-INF/xposed/scope.list
+          HASHES
+
       # ---------- 用 fcmfix 自带构建栈编译 ----------
       - name: Build with upstream gradle wrapper
         run: |
@@ -1150,59 +1165,49 @@ jobs:
           cd ..
           ls -l src/app/build/outputs/apk/release/
 
-      # ---------- keystore（缓存保证覆盖升级签名一致） ----------
-      - name: Load keystore cache
-        id: cache-keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.hypergms
-          key: hypergms-merge-keystore-v1
-
-      - name: Prepare keystore
+      - name: Verify unsigned APK and module metadata
         run: |
           set -euo pipefail
-          KEYSTORE_DIR="$HOME/.hypergms"
-          mkdir -p "$KEYSTORE_DIR"
-          if [ ! -f "$KEYSTORE_DIR/merged.jks" ]; then
-            keytool -genkeypair -v -keystore "$KEYSTORE_DIR/merged.jks" \
-              -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
-              -dname "CN=merged-hypergms,C=CN" >/dev/null 2>&1
+          apk=src/app/build/outputs/apk/release/app-release-unsigned.apk
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt" dump badging "$apk" > badging.txt
+          grep -F "package: name='com.kooritea.fcmfix' versionCode='$MODULE_VERSION_CODE' versionName='$MODULE_VERSION_NAME'" badging.txt
+          for file in java_init.list module.prop scope.list; do
+            entry="META-INF/xposed/$file"
+            unzip -p "$apk" "$entry" | cmp - "src/app/src/main/resources/$entry"
+          done
+          sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign release with original key only
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PASS" ]]; then
+            echo "::error::Missing original signing secrets. No replacement key will be generated."
+            exit 1
           fi
+          umask 077
+          ks="$(mktemp "$RUNNER_TEMP/merged.XXXXXX")"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks"
+          unset KEYSTORE_B64
+          cert=$(keytool -exportcert -keystore "$ks" -alias merged -storepass:env KEYSTORE_PASS | sha256sum | cut -d' ' -f1)
+          [[ "$cert" == "$EXPECTED_CERT" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/zipalign" -f -p 4 src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
+          apk=fcmfix_hypergms_merged.apk
+          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
+            --ks-key-alias merged --v1-signing-enabled true --v2-signing-enabled true \
+            --v3-signing-enabled true --out "$apk" merged-aligned.apk
+          "$bt/apksigner" verify --print-certs "$apk" > certs.txt
+          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" certs.txt
+          sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
 
-      # ---------- 对齐 + 签名（V1+V2+V3） ----------
-      - name: Align and sign
-        run: |
-          set -euo pipefail
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-
-          "$BT/zipalign" -f -p 4 \
-            src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
-
-          "$BT/apksigner" sign \
-            --ks "$HOME/.hypergms/merged.jks" --ks-pass "pass:$KEYSTORE_PASS" \
-            --ks-key-alias "$KEYSTORE_ALIAS" \
-            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-            --out fcmfix_hypergms_merged.apk merged-aligned.apk
-
-      # ---------- 验证产物 ----------
-      - name: Verify merged APK
-        run: |
-          set -euo pipefail
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          echo "--- package / version ---"
-          "$BT/aapt" dump badging fcmfix_hypergms_merged.apk | grep -E "^package|application-label:|versionCode|versionName" | head -5
-          echo "--- certs ---"
-          "$BT/apksigner" verify --print-certs fcmfix_hypergms_merged.apk | head -3
-          echo "--- java_init.list in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/java_init.list
-          echo "--- module.prop in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/module.prop
-          echo "--- scope.list in APK ---"
-          unzip -p fcmfix_hypergms_merged.apk META-INF/xposed/scope.list
-          ls -l fcmfix_hypergms_merged.apk
-
-      - name: Upload artifact
+      - name: Upload signed release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: actions/upload-artifact@v4
         with:
           name: fcmfix-hypergms-merged
