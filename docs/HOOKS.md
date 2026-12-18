@@ -1,6 +1,6 @@
 # Hook 档案
 
-基线为 [r46 生成逻辑](https://github.com/Matchout/fcmfix-hypergms/blob/adcca9be5e5cb57574d457a32d772fa6180ca8e3/.github/workflows/main.yml)。按 HyperGmsEntry 的计数组登记，不等于整个 APK 的全部 Hook。注册、命中、操作结果、通知送达是四种不同证据。历史命中来自用户提供的状态卡，未对每个方法单独关闭做对照。
+基线为 [r47 生成逻辑，v1.1.0 沿用](https://github.com/Matchout/fcmfix-hypergms/blob/e21bd75881bd6956c2676a3a79bd4e7afe7cecba/.github/workflows/main.yml)。按 HyperGmsEntry 的计数组登记，不等于整个 APK 的全部 Hook。注册、命中、操作结果、通知送达是四种不同证据。历史命中来自用户提供的状态卡，未对每个方法单独关闭做对照。
 
 ## system_server · HyperOS 4 预期 12 组
 

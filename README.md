@@ -6,8 +6,9 @@
 
 | 版本 | 适用情况 |
 | --- | --- |
-| [v1.0.0 · r46](https://github.com/Matchout/fcmfix-hypergms/releases/tag/v1.0.0) | 长期签名基线。已安装 r46 无需重复安装。 |
-| [r47 · 性能测试](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50260692543) | 独立分支，仍在验证夜间推送和待机功耗。已装 r47 并且运行正常，可以继续测试。 |
+| [v1.1.0 · r49](https://github.com/Matchout/fcmfix-hypergms/releases/tag/v1.1.0) | 推荐。合入 r47 性能优化，可从长期签名的 r46、r47 覆盖升级。 |
+| [v1.0.0 · r46](https://github.com/Matchout/fcmfix-hypergms/releases/tag/v1.0.0) | 上一稳定版。已安装新版请用 rollback-r46 回退。 |
+| [r47 · 实测基线](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50260692543) | 夜间实测正常。已装 r47 可继续使用。后续版本可用 rollback-r47 恢复此实现。 |
 
 ## 安装与升级
 

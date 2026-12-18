@@ -54,7 +54,7 @@ jobs:
           jq -e --arg sha "$sha" --argjson n "$n" '
             .head_branch == "main" and .head_sha == $sha and .run_number == $n
             and .conclusion == "success" and .path == ".github/workflows/main.yml"
-            and .event == "push" and (.head_commit.message | startswith("[rollback-r46]") | not)' run.json
+            and .event == "push" and (.head_commit.message | startswith("[rollback-") | not)' run.json
           if git show-ref --tags --verify --quiet "refs/tags/$tag"; then
             echo "::error::Version tag already exists. Refusing to replace it."
             exit 1

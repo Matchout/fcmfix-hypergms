@@ -5,7 +5,7 @@
 | 目标 | 操作 | 结果 |
 | --- | --- | --- |
 | 编译稳定代码 | [Build Merged FCMFix-HyperGMS](https://github.com/Matchout/fcmfix-hypergms/actions/workflows/main.yml) → main → Run workflow → build | 本次签名包，不自动发布 |
-| 从测试版恢复 | 同一页面选择 main 和 rollback-r46 | 新编号的 r46 功能包，见[排障说明](TROUBLESHOOTING.md#覆盖回退) |
+| 恢复历史功能 | 同一页面选择 main 和 rollback-r47 或 rollback-r46 | 新编号的指定功能包，见[排障说明](TROUBLESHOOTING.md#覆盖回退) |
 | 归档正式版 | 核验 main 的普通 push 构建后，先添加 releases/版本标签.md，再更新 releases/stable.json | 自动校验并发布指定 APK |
 | 发布任务重试 | [Publish verified stable APK](https://github.com/Matchout/fcmfix-hypergms/actions/workflows/release.yml) → main → Run workflow | 重新读取同一个清单，不会覆盖已有标签 |
 
@@ -18,7 +18,7 @@
 
 ## 回退实现
 
-同一个 main.yml 分配递增编号。手动选择 rollback-r46，或在 main 的构建相关推送中以 `[rollback-r46]` 开头提交，都会启用固定回退模式。脚本对 r46 工作流全文做 SHA-256 校验，只重放四段生成步骤，再核验 app/src 全树。构建、签名和 APK 验证使用当前工作流。普通 build 不执行旧配方。仅修改文档通常不触发编译。
+同一个 main.yml 分配递增编号。手动选择 rollback-r47 或 rollback-r46，或在 main 的构建相关推送中以 `[rollback-r47]` 或 `[rollback-r46]` 开头提交，都会启用固定回退模式。脚本对指定历史工作流全文做 SHA-256 校验，只重放四段生成步骤，再核验 app/src 全树。构建、签名和 APK 验证使用当前工作流。普通 build 不执行旧配方。仅修改文档通常不触发编译。
 
 ## 长期密钥
 

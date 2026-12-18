@@ -2,13 +2,21 @@
 
 发布标签用于标识经过选择的稳定构建，r 编号来自 GitHub Actions。下表保留原有开发版本名，编译结果和实测结论分别记录。
 
+## v1.1.0 · r49 · 2026-12-19
+
+[正式版](https://github.com/Matchout/fcmfix-hypergms/releases/tag/v1.1.0) · [主分支构建](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50401509696)
+
+- 合入下述 r47 系统侧性能改动，保留解冻顺序、广播临时豁免、白名单、作用域、上游版本及长期签名。versionCode 为 26111350。
+- 新增 rollback-r47，保留 rollback-r46。两种模式均用新构建号签名，见[覆盖回退](docs/TROUBLESHOOTING.md#覆盖回退)。
+- 真机反馈来自 r47。r49 通过构建和产物核验，尚未单独上机。
+
 ## 性能测试 · v009 / r47 · 2026-12-18
 
 [测试提交](https://github.com/Matchout/fcmfix-hypergms/commit/e21bd75881bd6956c2676a3a79bd4e7afe7cecba) · [构建](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50260692543)
 
 - 普通广播跳过不必要的 UID 查询。复用最近一个匹配类的 intent 字段，减少系统侧重复日志和诊断广播。
 - 系统侧统计改为按需合并写入。首次命中后约 10 秒写一次，空闲 60 秒后允许工作线程退出。
-- 重启日志显示系统 12 组、省电 3 组。观察到清理进程后的 Firebase 广播拉起及通知入队。长时间待机和耗电仍在验证，未合入稳定版。
+- 重启日志显示系统 12 组、省电 3 组。观察到清理进程后的 Firebase 广播拉起及通知入队。后续夜间息屏收信正常，功耗变化未经对照测试。
 
 ## v1.0.0 · v008 / r46 · 2026-12-18
 

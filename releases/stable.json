@@ -1,9 +1,9 @@
 {
-  "tag": "v1.0.0",
-  "run_id": 50259796183,
-  "run_number": 46,
-  "commit": "adcca9be5e5cb57574d457a32d772fa6180ca8e3",
+  "tag": "v1.1.0",
+  "run_id": 50401509696,
+  "run_number": 49,
+  "commit": "9dcbbd00812d7a617d8f36ba69cb8e0887337f16",
   "upstream": "e5ba88a668b4b4999bbbd39eefd9236749ed2370",
-  "apk_sha256": "c3bcc286e33f26a2bdcd62d16e4a3c4390ae974d6cfd835f3ffd24ce74b1c0d7",
+  "apk_sha256": "25b079fbacbc2f1542c3b1b49fa099d5b73cda4b213ceba13b5278cbee02f1b7",
   "channel": "stable"
 }

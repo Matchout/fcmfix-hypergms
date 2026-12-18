@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '构建模式（回退仅限 main，使用新编号重新编译 r46）'
+        description: '构建模式（回退仅限 main，使用新编号重新编译指定基线）'
         type: choice
-        options: [build, rollback-r46]
+        options: [build, rollback-r47, rollback-r46]
         default: build
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   build:
-    if: inputs.mode != 'rollback-r46' || github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || inputs.mode == 'build' || github.event_name == 'push'
     runs-on: ubuntu-latest
     env:
       UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
@@ -53,13 +53,27 @@ jobs:
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
-          rollback=false
-          if [[ "$GITHUB_REF" == refs/heads/main && ( "$MODE" == rollback-r46 || "$MESSAGE" == '[rollback-r46]'* ) ]]; then
-            rollback=true
-            echo "UPSTREAM_SHA=e5ba88a668b4b4999bbbd39eefd9236749ed2370" >> "$GITHUB_ENV"
+          baseline=''
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            case "$MESSAGE" in
+              '[rollback-r46]'*) MODE=rollback-r46 ;;
+              '[rollback-r47]'*) MODE=rollback-r47 ;;
+            esac
+            case "$MODE" in
+              rollback-r46) baseline=adcca9be5e5cb57574d457a32d772fa6180ca8e3 ;;
+              rollback-r47) baseline=e21bd75881bd6956c2676a3a79bd4e7afe7cecba ;;
+              ''|build) ;;
+              *) exit 1 ;;
+            esac
           fi
-          echo "ROLLBACK=$rollback" >> "$GITHUB_ENV"
-          echo "rollback-r46=$rollback" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$baseline" ]]; then
+            echo "UPSTREAM_SHA=e5ba88a668b4b4999bbbd39eefd9236749ed2370" >> "$GITHUB_ENV"
+            echo "BASELINE_REF=$baseline" >> "$GITHUB_ENV"
+            echo "ROLLBACK=true" >> "$GITHUB_ENV"
+          else
+            echo "ROLLBACK=false" >> "$GITHUB_ENV"
+          fi
+          echo "mode=${MODE:-build}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout pinned upstream
         uses: actions/checkout@v4
@@ -75,11 +89,11 @@ jobs:
           test "$(git -C src rev-parse HEAD)" = "$UPSTREAM_SHA"
           echo "workflow=$GITHUB_SHA upstream=$UPSTREAM_SHA" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Read fixed r46 recipe
+      - name: Read fixed rollback recipe
         if: env.ROLLBACK == 'true'
         uses: actions/checkout@v4
         with:
-          ref: adcca9be5e5cb57574d457a32d772fa6180ca8e3
+          ref: ${{ env.BASELINE_REF }}
           path: baseline
           persist-credentials: false
       - name: Read rollback helper
@@ -89,7 +103,7 @@ jobs:
           ref: ${{ github.sha }}
           path: maintenance
           persist-credentials: false
-      - name: Restore and verify r46 sources
+      - name: Restore and verify baseline sources
         if: env.ROLLBACK == 'true'
         run: python3 maintenance/scripts/rollback-r46.py
 
