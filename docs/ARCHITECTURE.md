@@ -27,3 +27,14 @@ Actions 将锁定的上游检出到 src，当前提交检出到 maintenance。�
 
 3. 后续功能修改如需更新摘要，先审查生成结果的具体差异并记录原因。发布时要求构建提交与发布提交的工作流 main.yml、module、patches、resources、scripts 一致。
 4. 不同构建编号会改变 APK 清单与签名文件。单独核对版本、证书和作用域，再比较解压后的 DEX、资源与其他内容。真机验证见[测试清单](TESTING.md)。
+
+## 第一次拆分的核验记录
+
+| GitHub Actions | 用途 | 结果 |
+| --- | --- | --- |
+| [r47](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50260692543) | 真机基线 | 对照来源 |
+| [r49](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50401509696) | v1.1.0 | 发布附件与原签名 APK 逐字节相同 |
+| [r50](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50401876211) | rollback-r47 | 历史配方重放、构建和签名通过 |
+| [r52](https://github.com/Matchout/fcmfix-hypergms/actions/runs/50403825228) | 拆分源码并复用全树校验 | 构建和签名通过，未发布 |
+
+四个 APK 中，397 个解压条目逐字节一致，包含 DEX、资源与模块元数据。AndroidManifest.xml 归一化版本名中的运行编号和 versionCode 后一致。其余三个差异条目为签名相关文件。签名证书相同。最终脚本已在本地分别重放 r46、r47 至源码校验通过。以上检查不包含新包真机安装、夜间延迟或待机功耗测试。
