@@ -1307,9 +1307,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/signing.p12.gpg?ref=$SIGNING_COMMIT" > "$RUNNER_TEMP/signing.p12.gpg"
-          test -s "$RUNNER_TEMP/signing.p12.gpg"
+          gh api --jq '.content' \
+            "repos/$GITHUB_REPOSITORY/contents/signing.p12.gpg?ref=$SIGNING_COMMIT" | base64 --decode > "$RUNNER_TEMP/signing.p12.gpg"
+          test "$(git hash-object "$RUNNER_TEMP/signing.p12.gpg")" = "d754106f36be44c70ed130706552fb78eca97c5d"
           bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
           echo "BT=$bt" >> "$GITHUB_ENV"
           "$bt/zipalign" -f -p 4 input/app-release-unsigned.apk aligned.apk
