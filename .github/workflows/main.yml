@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          [[ "$SIGN_PASS" =~ ^[a-zA-Z0-9]{32,}$ ]] || { echo "::error::Check FCMFIX_SIGNING_PASS format"; exit 1; }
+          [[ ${#SIGN_PASS} -ge 24 && "$SIGN_PASS" != *$'\n'* && "$SIGN_PASS" != *$'\r'* ]] || { echo "::error::Check FCMFIX_SIGNING_PASS format"; exit 1; }
           tmp="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXX")"
           trap 'rm -rf "$tmp"' EXIT
           export GNUPGHOME="$tmp/gpg"
@@ -38,13 +38,14 @@ jobs:
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           refs=$(git ls-remote origin refs/heads/signing-v1)
           [[ -z "$refs" ]] || { echo "::error::Signing branch already exists"; exit 1; }
+          export STORE_PASS="$(printf '%s' "$SIGN_PASS" | sha256sum | cut -d' ' -f1)"
           keytool -genkeypair -alias merged -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 20000 \
-            -keystore "$tmp/key.p12" -storepass:env SIGN_PASS -dname "CN=Matchout FCMFix HyperGMS"
+            -keystore "$tmp/key.p12" -storepass:env STORE_PASS -dname "CN=Matchout FCMFix HyperGMS"
           gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 \
             --s2k-count 65011712 -o signing.p12.gpg "$tmp/key.p12" <<< "$SIGN_PASS"
           gpg --batch --pinentry-mode loopback --passphrase-fd 0 --decrypt signing.p12.gpg <<< "$SIGN_PASS" | cmp - "$tmp/key.p12"
-          keytool -exportcert -keystore "$tmp/key.p12" -alias merged -storepass:env SIGN_PASS | sha256sum | cut -d' ' -f1 > certificate.sha256
-          unset SIGN_PASS
+          keytool -exportcert -keystore "$tmp/key.p12" -alias merged -storepass:env STORE_PASS | sha256sum | cut -d' ' -f1 > certificate.sha256
+          unset SIGN_PASS STORE_PASS
           git add signing.p12.gpg certificate.sha256
           git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "Encrypted Android signing backup v1"
           git push origin HEAD:refs/heads/signing-v1
