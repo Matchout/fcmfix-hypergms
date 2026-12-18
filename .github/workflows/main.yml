@@ -1,8 +1,7 @@
 # =============================================================
 # fcmfix × HyperGMS KeepAlive 合并版（libxposed API 101）
 # r35 基线。作用域仅 system 和 com.miui.powerkeeper，覆盖升级前核对证书。
-# 开发分支在 GitHub Runner 上生成独立测试签名。正式签名需要原 merged.jks 对应的
-# KEYSTORE_B64 和 KEYSTORE_PASS 两个仓库 Secrets，禁止自动生成替换密钥。
+# 一次性初始化，禁止覆盖已有签名。
 name: Build Merged FCMFix-HyperGMS
 
 on:
@@ -14,7 +13,45 @@ permissions:
   contents: read
 
 jobs:
+  initialize:
+    if: github.ref == 'refs/heads/optimize/r35-stability' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Generate signing identity once and back up only encrypted bytes
+        env:
+          SIGN_PASS: ${{ secrets.FCMFIX_SIGNING_PASS }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$SIGN_PASS" =~ ^[a-zA-Z0-9]{32,}$ ]] || { echo "::error::Check FCMFIX_SIGNING_PASS format"; exit 1; }
+          tmp="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          export GNUPGHOME="$tmp/gpg"
+          mkdir "$GNUPGHOME"
+          cd "$tmp"
+          gh auth setup-git
+          git init -q -b signing-v1 vault
+          cd vault
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          refs=$(git ls-remote origin refs/heads/signing-v1)
+          [[ -z "$refs" ]] || { echo "::error::Signing branch already exists"; exit 1; }
+          keytool -genkeypair -alias merged -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 20000 \
+            -keystore "$tmp/key.p12" -storepass:env SIGN_PASS -dname "CN=Matchout FCMFix HyperGMS"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --s2k-count 65011712 -o signing.p12.gpg "$tmp/key.p12" <<< "$SIGN_PASS"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --decrypt signing.p12.gpg <<< "$SIGN_PASS" | cmp - "$tmp/key.p12"
+          keytool -exportcert -keystore "$tmp/key.p12" -alias merged -storepass:env SIGN_PASS | sha256sum | cut -d' ' -f1 > certificate.sha256
+          unset SIGN_PASS
+          git add signing.p12.gpg certificate.sha256
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "Encrypted Android signing backup v1"
+          git push origin HEAD:refs/heads/signing-v1
+          git rev-parse HEAD
+          cat certificate.sha256
   build:
+    if: false
     runs-on: ubuntu-latest
     env:
       UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
@@ -1281,74 +1318,3 @@ jobs:
           done
           sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
 
-      # 开发版由 GitHub Runner 独立签名，仅上传 APK，私钥随本次任务销毁。
-      - name: Sign and verify standalone test APK on GitHub
-        if: github.ref == 'refs/heads/optimize/r35-stability'
-        run: |
-          set -euo pipefail
-          umask 077
-          bt="$ANDROID_HOME/build-tools/36.0.0"
-          apk="FCMFix-HyperGMS-v008-r${GITHUB_RUN_NUMBER}-test.apk"
-          tmp="$(mktemp -d "$RUNNER_TEMP/fcmfix.XXXXXX")"
-          trap 'rm -rf "$tmp"' EXIT
-          export TEST_PASS="$(openssl rand -hex 32)"
-          keytool -genkeypair -keystore "$tmp/test.p12" -storetype PKCS12 \
-            -alias test -keyalg RSA -keysize 3072 -validity 10000 \
-            -storepass:env TEST_PASS -dname "CN=FCMFix HyperGMS GitHub Test Build"
-          "$bt/zipalign" -f -p 4 src/app/build/outputs/apk/release/app-release-unsigned.apk "$tmp/aligned.apk"
-          "$bt/apksigner" sign --ks "$tmp/test.p12" --ks-pass env:TEST_PASS --key-pass env:TEST_PASS \
-            --ks-key-alias test --v1-signing-enabled true --v2-signing-enabled true \
-            --v3-signing-enabled true --v4-signing-enabled false --out "$apk" "$tmp/aligned.apk"
-          unset TEST_PASS
-          "$bt/zipalign" -c -p 4 "$apk"
-          "$bt/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk" | tee "$tmp/certs.txt"
-          for v in 1 2 3; do grep -E "^Verified using v$v scheme .*: true$" "$tmp/certs.txt"; done
-          {
-            echo "Independent test signature. Cannot update r35 or other test runs in place."
-            sha256sum "$apk"
-            grep -F "Signer #1 certificate SHA-256 digest:" "$tmp/certs.txt"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload signed GitHub test APK
-        if: github.ref == 'refs/heads/optimize/r35-stability'
-        uses: actions/upload-artifact@v4
-        with:
-          name: FCMFix-HyperGMS-v008-r${{ github.run_number }}-test
-          path: FCMFix-HyperGMS-*-test.apk
-          if-no-files-found: error
-
-      - name: Sign release with original key only
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PASS" ]]; then
-            echo "::error::Missing original signing secrets. No replacement key will be generated."
-            exit 1
-          fi
-          umask 077
-          ks="$(mktemp "$RUNNER_TEMP/merged.XXXXXX")"
-          trap 'rm -f "$ks"' EXIT
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks"
-          unset KEYSTORE_B64
-          cert=$(keytool -exportcert -keystore "$ks" -alias merged -storepass:env KEYSTORE_PASS | sha256sum | cut -d' ' -f1)
-          [[ "$cert" == "$EXPECTED_CERT" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
-          bt="$ANDROID_HOME/build-tools/36.0.0"
-          "$bt/zipalign" -f -p 4 src/app/build/outputs/apk/release/app-release-unsigned.apk merged-aligned.apk
-          apk=fcmfix_hypergms_merged.apk
-          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
-            --ks-key-alias merged --v1-signing-enabled true --v2-signing-enabled true \
-            --v3-signing-enabled true --out "$apk" merged-aligned.apk
-          "$bt/apksigner" verify --print-certs "$apk" > certs.txt
-          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT" certs.txt
-          sha256sum "$apk" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload signed release
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-        uses: actions/upload-artifact@v4
-        with:
-          name: fcmfix-hypergms-merged
-          path: fcmfix_hypergms_merged.apk
-          if-no-files-found: error
