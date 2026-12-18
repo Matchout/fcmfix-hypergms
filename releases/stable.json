@@ -4,5 +4,6 @@
   "run_number": 46,
   "commit": "adcca9be5e5cb57574d457a32d772fa6180ca8e3",
   "upstream": "e5ba88a668b4b4999bbbd39eefd9236749ed2370",
-  "apk_sha256": "c3bcc286e33f26a2bdcd62d16e4a3c4390ae974d6cfd835f3ffd24ce74b1c0d7"
+  "apk_sha256": "c3bcc286e33f26a2bdcd62d16e4a3c4390ae974d6cfd835f3ffd24ce74b1c0d7",
+  "channel": "stable"
 }

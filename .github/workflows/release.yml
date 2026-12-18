@@ -42,6 +42,14 @@ jobs:
           git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
           git show "$sha:.github/workflows/main.yml" > recipe.yml
           grep -Fx "      UPSTREAM_SHA: $up" recipe.yml
+          grep -Fx "      UPSTREAM_SHA: $up" .github/workflows/main.yml
+          # A release tag identifies the publishing snapshot. Its module recipe
+          # must still match the original build, even after CI-only edits.
+          for src in recipe.yml .github/workflows/main.yml; do
+            sed -n "/cat > .*HyperGmsEntry.java <<'JAVA_EOF'/,/^          JAVA_EOF$/p; /cat > patch.py <<'PY_EOF'/,/^          PY_EOF$/p; /XD=.*META-INF\/xposed/,/cat .*scope.list/p" "$src" > "$RUNNER_TEMP/$(basename "$src").recipe"
+          done
+          test -s "$RUNNER_TEMP/recipe.yml.recipe"
+          cmp "$RUNNER_TEMP/recipe.yml.recipe" "$RUNNER_TEMP/main.yml.recipe"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > run.json
           jq -e --arg sha "$sha" --argjson n "$n" '
             .head_branch == "main" and .head_sha == $sha and .run_number == $n
@@ -80,8 +88,8 @@ jobs:
             [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
             unzip -p "$apk" "$entry" | sha256sum | grep -F "$expected"
           done
-          jq --arg cert "$cert" --arg name "$version" --argjson code "$code" \
-            '. + {package:"com.kooritea.fcmfix", versionName:$name, versionCode:$code, certificate_sha256:$cert}' \
+          jq --arg release "$GITHUB_SHA" --arg cert "$cert" --arg name "$version" --argjson code "$code" \
+            '. + {release_commit:$release, package:"com.kooritea.fcmfix", versionName:$name, versionCode:$code, certificate_sha256:$cert}' \
             releases/stable.json > build-info.json
           cp docs/LICENSE-fcmfix.txt .
           sha256sum "$apk" build-info.json LICENSE-fcmfix.txt > SHA256SUMS.txt
@@ -92,8 +100,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cp "releases/$TAG.md" notes.md
+          printf '\n[APK 源码](https://github.com/%s/commit/%s) · [构建记录](https://github.com/%s/actions/runs/%s)\n' \
+            "$GITHUB_REPOSITORY" "$SOURCE" "$GITHUB_REPOSITORY" "$(jq -r .run_id releases/stable.json)" >> notes.md
           gh release create "$TAG" "FCMFix-HyperGMS-$TAG.apk" SHA256SUMS.txt build-info.json LICENSE-fcmfix.txt \
-            --target "$SOURCE" --title "FCMFix × HyperGMS $TAG · r$N" --notes-file "releases/$TAG.md" --draft
+            --target "$GITHUB_SHA" --title "FCMFix × HyperGMS $TAG · r$N" --notes-file notes.md --draft
           gh release edit "$TAG" --draft=false
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
           gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
