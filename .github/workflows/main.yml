@@ -9,13 +9,25 @@ name: Build Merged FCMFix-HyperGMS
 on:
   push:
     branches: [main, optimize/r35-stability]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'releases/**'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '构建模式（回退仅限 main，使用新编号重新编译 r46）'
+        type: choice
+        options: [build, rollback-r46]
+        default: build
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: inputs.mode != 'rollback-r46' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       UPSTREAM_SHA: e5ba88a668b4b4999bbbd39eefd9236749ed2370
@@ -35,6 +47,20 @@ jobs:
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
+      - name: Select source baseline
+        env:
+          MODE: ${{ inputs.mode }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          rollback=false
+          if [[ "$GITHUB_REF" == refs/heads/main && ( "$MODE" == rollback-r46 || "$MESSAGE" == '[rollback-r46]'* ) ]]; then
+            rollback=true
+            echo "UPSTREAM_SHA=e5ba88a668b4b4999bbbd39eefd9236749ed2370" >> "$GITHUB_ENV"
+          fi
+          echo "ROLLBACK=$rollback" >> "$GITHUB_ENV"
+          echo "rollback-r46=$rollback" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout pinned upstream
         uses: actions/checkout@v4
         with:
@@ -49,8 +75,27 @@ jobs:
           test "$(git -C src rev-parse HEAD)" = "$UPSTREAM_SHA"
           echo "workflow=$GITHUB_SHA upstream=$UPSTREAM_SHA" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Read fixed r46 recipe
+        if: env.ROLLBACK == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: adcca9be5e5cb57574d457a32d772fa6180ca8e3
+          path: baseline
+          persist-credentials: false
+      - name: Read rollback helper
+        if: env.ROLLBACK == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: maintenance
+          persist-credentials: false
+      - name: Restore and verify r46 sources
+        if: env.ROLLBACK == 'true'
+        run: python3 maintenance/scripts/rollback-r46.py
+
       # ---------- 注入 HyperGmsEntry（澎湃保活 + CN解锁 + 系统侧观测） ----------
       - name: Inject HyperGmsEntry source
+        if: env.ROLLBACK != 'true'
         run: |
           set -euo pipefail
           mkdir -p src/app/src/main/java/com/kooritea/fcmfix/hypergms
@@ -681,6 +726,7 @@ jobs:
 
       # ---------- 版本提升 + 布局重写 + 中文状态卡 + 系统侧观测 + Patch I + 上游补丁 ----------
       - name: Patch version, rewrite layouts, inject status card, patch upstream
+        if: env.ROLLBACK != 'true'
         run: |
           set -euo pipefail
           # r35 versionCode=26111301。按运行编号递增，重试沿用同一编号。
@@ -1223,6 +1269,7 @@ jobs:
 
       # ---------- 注册第二入口 + 调整 module.prop/scope.list ----------
       - name: Register entry and patch xposed metadata
+        if: env.ROLLBACK != 'true'
         run: |
           set -euo pipefail
           XD="src/app/src/main/resources/META-INF/xposed"
@@ -1245,6 +1292,7 @@ jobs:
 
       # 只允许有意审查过的核心变更更新下列基线。
       - name: Check protected r35 files
+        if: env.ROLLBACK != 'true'
         working-directory: src
         run: |
           set -euo pipefail
